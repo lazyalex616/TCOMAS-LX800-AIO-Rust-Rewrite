@@ -1,0 +1,15 @@
+/target/
+/dist/
+*.exe
+*.pdb
+*.lxv
+/studio.json
+/appearance.txt
+/language.txt
+/Recovered.*
+/thumbs/Recovered.*
+/presets/
+/legacy/
+/extras/
+*.log
+*.csv

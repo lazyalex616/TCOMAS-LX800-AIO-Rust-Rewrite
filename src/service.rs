@@ -1,0 +1,1041 @@
+//! Optional, unattended Windows display service. No desktop, network or media
+//! import path runs under the service account. Invoke dispatch before any UI.
+use std::{
+    ffi::{c_void, OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    mem::size_of,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::{
+            GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED,
+            ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_SPECIFIC_ERROR,
+            INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        },
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, GetDriveTypeW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        },
+        System::{
+            Com::CoTaskMemFree,
+            Memory::{
+                CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+                FILE_MAP_READ, FILE_MAP_WRITE, PAGE_READWRITE,
+            },
+            Services::*,
+            Threading::{
+                GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+            },
+        },
+        UI::Shell::{
+            FOLDERID_ProgramFiles, IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteExW,
+            SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        },
+    },
+};
+
+type Res<T> = Result<T, String>;
+use crate::i18n::tr;
+type Play = fn(Option<&Path>, &AtomicBool) -> Res<()>;
+const NAME: *const u16 = w!("LX800Studio");
+const ACCOUNT: &str = r"NT AUTHORITY\LocalService";
+const EXE: &str = "LX800Service.exe";
+const MEDIA: &str = "current.lxv";
+const LOCALE: &str = "language.txt";
+const LIMIT: u64 = 512 * 1024 * 1024;
+static PLAYER: OnceLock<Play> = OnceLock::new();
+static STOP: AtomicBool = AtomicBool::new(false);
+static SCM_STATUS: Mutex<usize> = Mutex::new(0);
+static DIAG: OnceLock<OwnedHandle> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Install(Option<PathBuf>),
+    Start,
+    Stop,
+    Uninstall,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Missing,
+    Stopped,
+    Running,
+    Pending,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn last() -> String {
+    err(io::Error::last_os_error())
+}
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+// SAFETY: caller supplies the null-terminated UTF-16 field of a live Windows structure.
+unsafe fn os_string(ptr: *const u16) -> OsString {
+    let mut n = 0;
+    if !ptr.is_null() {
+        while *ptr.add(n) != 0 {
+            n += 1;
+        }
+    }
+    if n == 0 {
+        OsString::new()
+    } else {
+        OsString::from_wide(std::slice::from_raw_parts(ptr, n))
+    }
+}
+fn root() -> Res<PathBuf> {
+    let mut p = null_mut();
+    unsafe {
+        let hr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut p);
+        if hr < 0 || p.is_null() {
+            return Err(format!(
+                "{} ({hr:#x})",
+                tr("Program Files 不可用", "Program Files unavailable")
+            ));
+        }
+        let dir = PathBuf::from(os_string(p)).join("LX800 Studio");
+        CoTaskMemFree(p.cast());
+        Ok(dir)
+    }
+}
+fn image(root: &Path) -> String {
+    format!("\"{}\" --service-run", root.join(EXE).display())
+}
+
+struct Sc(SC_HANDLE);
+impl Drop for Sc {
+    fn drop(&mut self) {
+        unsafe {
+            CloseServiceHandle(self.0);
+        }
+    }
+}
+impl Sc {
+    fn manager(create: bool) -> Res<Self> {
+        let access = SC_MANAGER_CONNECT | if create { SC_MANAGER_CREATE_SERVICE } else { 0 };
+        let h = unsafe { OpenSCManagerW(null(), null(), access) };
+        if h.is_null() {
+            Err(last())
+        } else {
+            Ok(Self(h))
+        }
+    }
+    fn find(&self, access: u32) -> Res<Option<Self>> {
+        let h = unsafe { OpenServiceW(self.0, NAME, SERVICE_QUERY_STATUS | access) };
+        if !h.is_null() {
+            Ok(Some(Self(h)))
+        } else if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST {
+            Ok(None)
+        } else {
+            Err(last())
+        }
+    }
+    fn register(&self, dir: &Path) -> Res<Self> {
+        let h = unsafe {
+            CreateServiceW(
+                self.0,
+                NAME,
+                w!("LumaArc · TCOMAS LX800 Display"),
+                SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                wide(image(dir)).as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                wide(ACCOUNT).as_ptr(),
+                null(),
+            )
+        };
+        if h.is_null() {
+            Err(last())
+        } else {
+            Ok(Self(h))
+        }
+    }
+    fn check_owner(&self, dir: &Path) -> Res<()> {
+        // QueryServiceConfig caps the response at 8 KiB. Use aligned backing storage.
+        let mut buf = [0usize; 8192 / size_of::<usize>()];
+        let mut used = 0;
+        let p = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        unsafe {
+            if QueryServiceConfigW(self.0, p, 8192, &mut used) == 0 {
+                return Err(last());
+            }
+            let cfg = &*p;
+            if cfg.dwServiceType != SERVICE_WIN32_OWN_PROCESS
+                || !os_string(cfg.lpBinaryPathName).eq_ignore_ascii_case(OsStr::new(&image(dir)))
+                || !os_string(cfg.lpServiceStartName).eq_ignore_ascii_case(OsStr::new(ACCOUNT))
+            {
+                return Err(tr(
+                    "同名 Windows 服务不属于此程序，已取消操作",
+                    "A different Windows service already uses this name.",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    fn info(&self) -> Res<SERVICE_STATUS_PROCESS> {
+        let mut s = SERVICE_STATUS_PROCESS::default();
+        let mut used = 0;
+        if unsafe {
+            QueryServiceStatusEx(
+                self.0,
+                SC_STATUS_PROCESS_INFO,
+                (&mut s as *mut SERVICE_STATUS_PROCESS).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut used,
+            )
+        } == 0
+        {
+            Err(last())
+        } else {
+            Ok(s)
+        }
+    }
+    fn wait(&self, goal: u32) -> Res<()> {
+        let start = Instant::now();
+        loop {
+            let s = self.info()?;
+            if s.dwCurrentState == goal {
+                return Ok(());
+            }
+            if goal == SERVICE_RUNNING && s.dwCurrentState == SERVICE_STOPPED {
+                return Err(format!(
+                    "{} ({}/{})",
+                    tr("服务启动失败", "Service failed to start"),
+                    s.dwWin32ExitCode,
+                    s.dwServiceSpecificExitCode
+                ));
+            }
+            if start.elapsed() >= Duration::from_secs(20) {
+                return Err(
+                    tr("等待服务切换状态超时", "Timed out waiting for the service.").into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    fn start(&self) -> Res<()> {
+        match self.info()?.dwCurrentState {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_START_PENDING => return self.wait(SERVICE_RUNNING),
+            SERVICE_STOP_PENDING => self.wait(SERVICE_STOPPED)?,
+            SERVICE_STOPPED => (),
+            _ => {
+                return Err(tr(
+                    "服务状态异常，无法启动",
+                    "Cannot start the service in its current state.",
+                )
+                .into())
+            }
+        }
+        if unsafe { StartServiceW(self.0, 0, null()) } == 0 {
+            return Err(last());
+        }
+        self.wait(SERVICE_RUNNING)?;
+        thread::sleep(Duration::from_millis(400));
+        self.wait(SERVICE_RUNNING)
+    }
+    fn stop(&self) -> Res<()> {
+        let mut s = self.info()?;
+        if s.dwCurrentState == SERVICE_STOPPED {
+            return Ok(());
+        }
+        if s.dwCurrentState == SERVICE_START_PENDING {
+            self.wait(SERVICE_RUNNING)?;
+            s = self.info()?;
+        }
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, s.dwProcessId) };
+        let process = (!h.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(h) });
+        if s.dwCurrentState != SERVICE_STOP_PENDING
+            && unsafe {
+                ControlService(self.0, SERVICE_CONTROL_STOP, &mut SERVICE_STATUS::default())
+            } == 0
+        {
+            return Err(last());
+        }
+        self.wait(SERVICE_STOPPED)?;
+        if let Some(h) = process {
+            if unsafe { WaitForSingleObject(h.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+                return Err(tr(
+                    "服务进程退出超时",
+                    "Timed out waiting for the service to exit.",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    fn remove(&self) -> Res<()> {
+        if unsafe { DeleteService(self.0) } == 0 {
+            Err(last())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn info() -> Res<Option<SERVICE_STATUS_PROCESS>> {
+    Sc::manager(false)?.find(0)?.map(|s| s.info()).transpose()
+}
+pub fn status() -> Res<Status> {
+    Ok(match info()?.map(|s| s.dwCurrentState) {
+        None => Status::Missing,
+        Some(SERVICE_RUNNING) => Status::Running,
+        Some(SERVICE_STOPPED) => Status::Stopped,
+        _ => Status::Pending,
+    })
+}
+
+// No user-writable control channel. The small diagnostic ring is read-only for
+// interactive users and goes away with the service process.
+fn secure<T>(acl: &str, create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Res<T>) -> Res<T> {
+    unsafe {
+        let mut sd = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(acl).as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            return Err(last());
+        }
+        let result = create(&SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        });
+        LocalFree(sd);
+        result
+    }
+}
+const SLOT: usize = 64;
+const SLOT_COUNT: usize = 8;
+const SIZE: usize = (1 + SLOT_COUNT * SLOT) * size_of::<u32>();
+fn diag_name(pid: u32) -> Vec<u16> {
+    wide(format!(r"Global\LX800Studio.Diag.{pid}"))
+}
+fn create_ring(name: &[u16]) -> Res<OwnedHandle> {
+    secure(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;GR;;;AU)",
+        |sa| {
+            let h = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    sa,
+                    PAGE_READWRITE,
+                    0,
+                    SIZE as u32,
+                    name.as_ptr(),
+                )
+            };
+            if h.is_null() {
+                return Err(last());
+            }
+            let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            let handle = unsafe { OwnedHandle::from_raw_handle(h) };
+            if exists {
+                return Err(tr("诊断通道已存在", "Diagnostic channel is already in use.").into());
+            }
+            Ok(handle)
+        },
+    )
+}
+fn mapped<T>(file: &OwnedHandle, access: u32, op: impl FnOnce(&[AtomicU32]) -> T) -> Res<T> {
+    let view = unsafe { MapViewOfFile(file.as_raw_handle(), access, 0, 0, SIZE) };
+    if view.Value.is_null() {
+        return Err(last());
+    }
+    // Mapping starts on a page boundary. Each reader copies atomic words before unmapping.
+    let output = op(unsafe { std::slice::from_raw_parts(view.Value.cast(), SIZE / 4) });
+    unsafe {
+        UnmapViewOfFile(view);
+    }
+    Ok(output)
+}
+fn publish(file: &OwnedHandle, msg: &str) -> Res<()> {
+    mapped(file, FILE_MAP_WRITE, |mem| {
+        let n = mem[0].load(Ordering::Relaxed);
+        let k = 1 + (n as usize % SLOT_COUNT) * SLOT;
+        let mut data = [0u8; SLOT * 4];
+        let len = msg.floor_char_boundary(data.len() - 1);
+        data[..len].copy_from_slice(&msg.as_bytes()[..len]);
+        mem[0].store(n | 0x80000000, Ordering::SeqCst);
+        for (i, word) in data.as_chunks::<4>().0.iter().enumerate() {
+            mem[k + i].store(u32::from_le_bytes(*word), Ordering::SeqCst);
+        }
+        mem[0].store((n + 1) & 0x7fffffff, Ordering::SeqCst);
+    })
+}
+fn recent(file: &OwnedHandle) -> Res<Vec<String>> {
+    mapped(file, FILE_MAP_READ, |mem| {
+        for _ in 0..5 {
+            let n = mem[0].load(Ordering::SeqCst) as usize;
+            if n >= 0x80000000 {
+                thread::yield_now();
+                continue;
+            }
+            let mut lines = Vec::new();
+            for i in n.saturating_sub(SLOT_COUNT)..n {
+                let k = 1 + (i % SLOT_COUNT) * SLOT;
+                let bytes: Vec<u8> = mem[k..k + SLOT]
+                    .iter()
+                    .flat_map(|w| w.load(Ordering::SeqCst).to_le_bytes())
+                    .take_while(|&b| b != 0)
+                    .collect();
+                lines.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            if mem[0].load(Ordering::SeqCst) as usize == n {
+                return lines;
+            }
+        }
+        Vec::new()
+    })
+}
+/// The single display worker publishes connection state and bounded cadence summaries.
+/// Use short public status messages without media paths or personal data.
+pub fn report(message: &str) {
+    if let Some(h) = DIAG.get() {
+        let _ = publish(h, message);
+    }
+}
+pub fn diagnostics() -> Res<Vec<String>> {
+    let Some(s) = info()? else {
+        return Ok(Vec::new());
+    };
+    if s.dwCurrentState != SERVICE_RUNNING {
+        if s.dwWin32ExitCode != 0 {
+            return Ok(vec![format!(
+                "{} {}/{}",
+                tr("服务已停止，错误", "Service stopped, error"),
+                s.dwWin32ExitCode,
+                s.dwServiceSpecificExitCode
+            )]);
+        }
+        return Ok(vec![]);
+    }
+    let h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, diag_name(s.dwProcessId).as_ptr()) };
+    if h.is_null() {
+        return Err(tr(
+            "服务已启动，未取得屏幕连接状态",
+            "Service running. Display status is unavailable.",
+        )
+        .into());
+    }
+    recent(&unsafe { OwnedHandle::from_raw_handle(h) })
+}
+
+// Reject remote shares, alternate data streams and reparse points. Installer
+// copies bytes into newly created files, never source permissions.
+fn local(path: &Path) -> Res<()> {
+    let s = path
+        .to_str()
+        .ok_or(tr("文件路径编码无效", "Invalid path encoding."))?;
+    let b = s.as_bytes();
+    if b.len() < 4
+        || !b[0].is_ascii_alphabetic()
+        || b[1] != b':'
+        || !matches!(b[2], b'\\' | b'/')
+        || s[3..].contains([':', '"', '\0'])
+        || s[3..].split(['\\', '/']).any(|x| x.ends_with([' ', '.']))
+    {
+        return Err(tr(
+            "服务文件必须位于本机固定磁盘",
+            "Use a local fixed disk for service files.",
+        )
+        .into());
+    }
+    let drive = wide(format!("{}:\\", b[0] as char));
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
+        return Err(tr(
+            "服务文件不能使用网络盘或移动盘",
+            "Network and removable drives are unsupported.",
+        )
+        .into());
+    }
+    let mut parts: Vec<_> = path.ancestors().collect();
+    parts.reverse();
+    for item in parts {
+        if fs::symlink_metadata(item).map_err(err)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(tr(
+                "服务路径不能包含重解析点",
+                "Service paths must not contain reparse points.",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+fn copy_local(src: &Path, dst: &Path, max: u64) -> Res<()> {
+    local(src)?;
+    let mut from = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(src)
+        .map_err(err)?;
+    let meta = from.metadata().map_err(err)?;
+    if !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > max
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(tr(
+            "服务文件无效或超出大小限制",
+            "Invalid or oversized service file.",
+        )
+        .into());
+    }
+    let mut out = File::create_new(dst).map_err(err)?;
+    let n = io::copy(&mut from, &mut out).map_err(err)?;
+    if n != meta.len() {
+        return Err(tr("服务文件复制不完整", "Incomplete service file copy.").into());
+    }
+    out.sync_all().map_err(err)
+}
+fn discard(path: &Path) -> Res<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err(e)),
+    }
+}
+fn valid_lxv(path: &Path) -> Res<()> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lxv"))
+    {
+        return Err(tr("仅接受转换后的 .lxv 文件", "Select a prepared .lxv file.").into());
+    }
+    local(path)
+}
+fn stage(dir: &Path, source: Option<&Path>) -> Res<()> {
+    let exe = std::env::current_exe().map_err(err)?;
+    copy_local(&exe, &dir.join("next.exe"), 128 * 1024 * 1024)?;
+    let mut lang = File::create_new(dir.join("next.lang")).map_err(err)?;
+    lang.write_all(tr("zh-CN", "en").as_bytes()).map_err(err)?;
+    lang.sync_all().map_err(err)?;
+    if let Some(path) = source {
+        valid_lxv(path)?;
+        let copy = dir.join("next.lxv");
+        copy_local(path, &copy, LIMIT)?;
+        let mut clip = crate::media::Clip::open(&copy)?;
+        let mut frame = Vec::new();
+        for _ in 0..clip.count {
+            clip.next(&mut frame)?;
+        }
+    }
+    Ok(())
+}
+
+fn swap(dir: &Path, go: impl FnOnce() -> Res<()>) -> Res<()> {
+    let mut moved = Vec::new();
+    let mut placed = Vec::new();
+    let result = (|| {
+        for (name, next, old) in [
+            (EXE, "next.exe", "prior.exe"),
+            (MEDIA, "next.lxv", "prior.lxv"),
+            (LOCALE, "next.lang", "prior.lang"),
+        ] {
+            let (live, temp, backup) = (dir.join(name), dir.join(next), dir.join(old));
+            if backup.try_exists().map_err(err)? {
+                return Err(tr(
+                    "存在上次未恢复的服务备份，原文件已保留",
+                    "Unrestored service backup found. Original files preserved.",
+                )
+                .into());
+            }
+            if live.try_exists().map_err(err)? {
+                fs::rename(&live, &backup).map_err(err)?;
+                moved.push((backup, live.clone()));
+            }
+            if temp.try_exists().map_err(err)? {
+                fs::rename(&temp, &live).map_err(err)?;
+                placed.push(live);
+            }
+        }
+        go()
+    })();
+    if let Err(problem) = result {
+        for path in placed {
+            discard(&path)?;
+        }
+        for (backup, live) in moved {
+            fs::rename(backup, live)
+                .map_err(|e| format!("{problem} · {} {e}", tr("回退失败", "Rollback failed")))?;
+        }
+        return Err(problem);
+    }
+    for (backup, _) in moved {
+        discard(&backup)?;
+    }
+    Ok(())
+}
+fn install(scm: &Sc, existing: Option<&Sc>, dir: &Path, source: Option<&Path>) -> Res<()> {
+    if existing.is_none() {
+        secure(
+            "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;LS)",
+            |sa| {
+                if unsafe { CreateDirectoryW(wide(dir).as_ptr(), sa) } == 0 {
+                    return Err(format!(
+                        "{} {}",
+                        tr("不能创建独立服务目录。", "Cannot create service directory."),
+                        last()
+                    ));
+                }
+                Ok(())
+            },
+        )?;
+    }
+    local(dir)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join("update.lock"))
+        .map_err(err)?;
+    let mut created = None;
+    let result = (|| {
+        for n in ["next.exe", "next.lxv", "next.lang"] {
+            discard(&dir.join(n))?;
+        }
+        stage(dir, source)?;
+        let mut restart = false;
+        if let Some(s) = existing {
+            restart = s.info()?.dwCurrentState == SERVICE_RUNNING;
+            s.stop()?;
+        }
+        let result = swap(dir, || {
+            let s = if let Some(s) = existing {
+                s
+            } else {
+                created.insert(scm.register(dir)?)
+            };
+            if let Err(e) = s.start() {
+                let _ = s.stop();
+                if existing.is_none() {
+                    s.remove()?;
+                }
+                return Err(e);
+            }
+            Ok(())
+        });
+        if result.is_err() && restart {
+            if let Some(s) = existing {
+                s.start().map_err(|e| {
+                    format!(
+                        "{} {e}",
+                        tr(
+                            "原服务恢复启动失败",
+                            "Could not restart the original service."
+                        )
+                    )
+                })?;
+            }
+        }
+        result
+    })();
+    for n in ["next.exe", "next.lxv", "next.lang"] {
+        let _ = discard(&dir.join(n));
+    }
+    drop(lock);
+    if result.is_err() && existing.is_none() {
+        let _ = discard(&dir.join("update.lock"));
+        let _ = fs::remove_dir(dir);
+    }
+    result
+}
+fn manage(action: Action) -> Res<()> {
+    if unsafe { IsUserAnAdmin() } == 0 {
+        return Err(tr(
+            "请使用面板的服务按钮或管理员权限执行",
+            "Use the service controls or run as administrator.",
+        )
+        .into());
+    }
+    let dir = root()?;
+    let scm = Sc::manager(matches!(action, Action::Install(_)))?;
+    let s = scm.find(SERVICE_START | SERVICE_STOP | SERVICE_QUERY_CONFIG | DELETE)?;
+    if let Some(s) = s.as_ref() {
+        s.check_owner(&dir)?;
+        local(&dir)?;
+    }
+    if let Action::Install(src) = action {
+        return install(&scm, s.as_ref(), &dir, src.as_deref());
+    }
+    let Some(s) = s else {
+        return if action == Action::Uninstall {
+            Ok(())
+        } else {
+            Err(tr("服务尚未安装", "Service not installed.").into())
+        };
+    };
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join("update.lock"))
+        .map_err(err)?;
+    match action {
+        Action::Start => s.start(),
+        Action::Stop => s.stop(),
+        Action::Uninstall => {
+            s.stop()?;
+            s.remove()?;
+            drop(s);
+            drop(lock);
+            for n in [
+                EXE,
+                MEDIA,
+                "next.exe",
+                "next.lxv",
+                "prior.exe",
+                "prior.lxv",
+                LOCALE,
+                "next.lang",
+                "prior.lang",
+                "update.lock",
+            ] {
+                discard(&dir.join(n))?;
+            }
+            fs::remove_dir(dir).map_err(err)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Synchronous. Invoke only on an explicit management action, from a worker.
+pub fn elevate(action: Action) -> Res<()> {
+    if unsafe { IsUserAnAdmin() } != 0 {
+        return manage(action);
+    }
+    let exe = std::env::current_exe().map_err(err)?;
+    local(&exe)?;
+    let cmd = match action {
+        Action::Install(None) => "--service-install".into(),
+        Action::Install(Some(src)) => {
+            valid_lxv(&src)?;
+            format!("--service-install \"{}\"", src.display())
+        }
+        Action::Start => "--service-start".into(),
+        Action::Stop => "--service-stop".into(),
+        Action::Uninstall => "--service-uninstall".into(),
+    };
+    let path = wide(exe);
+    let args = wide(cmd);
+    let cwd = wide(root()?.parent().ok_or(tr(
+        "无法确定安装位置",
+        "Cannot determine installation path.",
+    ))?);
+    let mut cfg = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: path.as_ptr(),
+        lpParameters: args.as_ptr(),
+        lpDirectory: cwd.as_ptr(),
+        nShow: 0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut cfg) == 0 || cfg.hProcess.is_null() {
+            return Err(if GetLastError() == ERROR_CANCELLED {
+                tr("已取消服务操作", "Service operation canceled.").into()
+            } else {
+                last()
+            });
+        }
+        let child = OwnedHandle::from_raw_handle(cfg.hProcess);
+        let mut code = 0;
+        if WaitForSingleObject(child.as_raw_handle(), INFINITE) != WAIT_OBJECT_0
+            || GetExitCodeProcess(child.as_raw_handle(), &mut code) == 0
+        {
+            return Err(last());
+        }
+        if code != 0 {
+            return Err(format!(
+                "{} ({code})",
+                tr(
+                    "服务操作失败，请检查素材和服务状态",
+                    "Service operation failed. Check the media and service state."
+                )
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn signal(h: usize, state: u32, error: bool) -> bool {
+    let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
+    let data = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: if error {
+            ERROR_SERVICE_SPECIFIC_ERROR
+        } else {
+            0
+        },
+        dwServiceSpecificExitCode: error as u32,
+        dwCheckPoint: pending as u32,
+        dwWaitHint: if pending { 15000 } else { 0 },
+    };
+    unsafe { SetServiceStatus(h as SERVICE_STATUS_HANDLE, &data) != 0 }
+}
+unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
+    match code {
+        SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_STOP => {
+            if let Ok(h) = SCM_STATUS.lock() {
+                if *h != 0 && !STOP.swap(true, Ordering::AcqRel) {
+                    signal(*h, SERVICE_STOP_PENDING, false);
+                }
+            }
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => 0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+fn play_from(
+    dir: &Path,
+    play: Play,
+    stop: &AtomicBool,
+    ready: impl FnOnce() -> Res<()>,
+) -> Res<()> {
+    let path = dir.join(MEDIA);
+    let source = if path.try_exists().map_err(err)? {
+        valid_lxv(&path)?;
+        crate::media::Clip::open(&path)?;
+        Some(path.as_path())
+    } else {
+        None
+    };
+    ready()?;
+    play(source, stop)
+}
+unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
+    let h = RegisterServiceCtrlHandlerExW(NAME, Some(control), null()) as usize;
+    if h == 0 {
+        return;
+    }
+    if let Ok(mut handle) = SCM_STATUS.lock() {
+        *handle = h;
+    }
+    signal(h, SERVICE_START_PENDING, false);
+    let result = (|| {
+        let dir = root()?;
+        local(&dir)?;
+        let play = *PLAYER
+            .get()
+            .ok_or(tr("缺少服务播放入口", "Service playback is unavailable."))?;
+        if let Ok(mapping) = create_ring(&diag_name(std::process::id())) {
+            let _ = DIAG.set(mapping);
+        }
+        report("服务启动，正在连接水冷屏");
+        play_from(&dir, play, &STOP, || {
+            if signal(h, SERVICE_RUNNING, false) {
+                Ok(())
+            } else {
+                Err(last())
+            }
+        })
+    })();
+    if let Ok(mut handle) = SCM_STATUS.lock() {
+        *handle = 0;
+    }
+    signal(h, SERVICE_STOPPED, result.is_err());
+}
+fn run(play: Play) -> Res<()> {
+    PLAYER
+        .set(play)
+        .map_err(|_| tr("服务已调用", "Service entry already in use."))?;
+    let mut name = wide("LX800Studio");
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        Err(last())
+    } else {
+        Ok(())
+    }
+}
+pub fn dispatch(args: &[OsString], play: Play) -> Option<Res<()>> {
+    let verb = args.first()?.to_str()?;
+    if !verb.starts_with("--service-") {
+        return None;
+    }
+    Some(match (verb, args.len()) {
+        ("--service-run", 1) => run(play),
+        ("--service-install", 1) => manage(Action::Install(None)),
+        ("--service-install", 2) => manage(Action::Install(Some(PathBuf::from(&args[1])))),
+        ("--service-start", 1) => manage(Action::Start),
+        ("--service-stop", 1) => manage(Action::Stop),
+        ("--service-uninstall", 1) => manage(Action::Uninstall),
+        _ => Err(tr("无效的服务参数", "Invalid service arguments.").into()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn status_ring_is_bounded_and_utf8() {
+        let name = wide(format!(
+            r"Local\LX800Studio.Diag.test.{}",
+            std::process::id()
+        ));
+        let writer = create_ring(&name).unwrap();
+        for n in 0..10 {
+            publish(&writer, &format!("屏幕连接 {n}")).unwrap();
+        }
+        let h = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+        assert!(!h.is_null());
+        let reader = unsafe { OwnedHandle::from_raw_handle(h) };
+        let lines = recent(&reader).unwrap();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0], "屏幕连接 2");
+        assert_eq!(lines[7], "屏幕连接 9");
+        publish(&writer, &"测".repeat(110)).unwrap();
+        assert_eq!(recent(&reader).unwrap()[7], "测".repeat(85));
+    }
+    #[test]
+    fn service_arguments_and_paths() {
+        let play: Play = |_, _| panic!("must not start");
+        assert!(dispatch(&["--preview".into()], play).is_none());
+        assert!(dispatch(&["--service-stop".into(), "--junk".into()], play)
+            .unwrap()
+            .is_err());
+        assert!(dispatch(&["--service-run".into(), "custom".into()], play)
+            .unwrap()
+            .is_err());
+        for p in [
+            r"\\host\share\a.lxv",
+            r"relative.lxv",
+            r"C:\a:stream.lxv",
+            r"C:\a\..\b.lxv",
+            r"C:\a.bat",
+        ] {
+            assert!(valid_lxv(Path::new(p)).is_err());
+        }
+        assert_eq!(
+            image(Path::new(r"C:\Program Files\LX800 Studio")),
+            r#""C:\Program Files\LX800 Studio\LX800Service.exe" --service-run"#
+        );
+    }
+    #[test]
+    fn isolated_service_staging_and_rollback() {
+        // No SCM calls, service installation, UAC, device access or child execution.
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/lx800-service-test-{}", std::process::id()));
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let clip = dir.join("测试 1.lxv");
+        let mut frame = Vec::new();
+        crate::media::encode(&vec![10; 480 * 480 * 3], 0, &mut frame).unwrap();
+        let mut data = b"LXV1\xe0\x01\xe0\x01".to_vec();
+        for value in [20, 0, 1, frame.len() as u32, crc32fast::hash(&frame)] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(&frame);
+        fs::write(&clip, &data).unwrap();
+        stage(&dir, Some(&clip)).unwrap();
+        let stop = AtomicBool::new(false);
+        let ready = AtomicBool::new(false);
+        swap(&dir, || {
+            play_from(
+                &dir,
+                |path, stop| {
+                    let mut f = crate::media::Clip::open(path.unwrap())?;
+                    f.next(&mut vec![])?;
+                    stop.store(true, Ordering::Release);
+                    Ok(())
+                },
+                &stop,
+                || {
+                    ready.store(true, Ordering::Release);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        assert!(stop.load(Ordering::Acquire) && ready.load(Ordering::Acquire));
+        let original = fs::metadata(dir.join(EXE)).unwrap().len();
+        let locale = fs::read(dir.join(LOCALE)).unwrap();
+        assert_eq!(locale, tr("zh-CN", "en").as_bytes());
+        fs::write(dir.join("next.lang"), b"en").unwrap();
+        fs::write(dir.join("next.exe"), b"replacement").unwrap();
+        assert!(swap(&dir, || Err("simulated startup failure".into())).is_err());
+        assert_eq!(fs::metadata(dir.join(EXE)).unwrap().len(), original);
+        assert_eq!(fs::read(dir.join(MEDIA)).unwrap(), data);
+        assert_eq!(fs::read(dir.join(LOCALE)).unwrap(), locale);
+        fs::write(dir.join("next.exe"), b"replacement").unwrap();
+        swap(&dir, || {
+            play_from(
+                &dir,
+                |path, _| {
+                    assert!(path.is_none());
+                    Ok(())
+                },
+                &stop,
+                || Ok(()),
+            )
+        })
+        .unwrap();
+        assert!(!dir.join(MEDIA).exists());
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&clip, &data).unwrap();
+        assert!(stage(&dir, Some(&clip)).is_err());
+        for name in [
+            "测试 1.lxv",
+            "next.exe",
+            "next.lxv",
+            "next.lang",
+            LOCALE,
+            EXE,
+        ] {
+            discard(&dir.join(name)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+}

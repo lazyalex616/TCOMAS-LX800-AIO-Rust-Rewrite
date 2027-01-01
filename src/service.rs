@@ -72,6 +72,7 @@ static DIAG: OnceLock<OwnedHandle> = OnceLock::new();
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Install(Option<PathBuf>),
+    Offline(crate::offline::Options, Option<PathBuf>),
     Start,
     Stop,
     Uninstall,
@@ -316,6 +317,151 @@ pub fn status() -> Res<Status> {
 
 // No user-writable control channel. The small diagnostic ring is read-only for
 // interactive users and goes away with the service process.
+const LIGHT_FILE: &str = "brightness.dat";
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Light {
+    pub level: u8,
+    pub off: bool,
+    pub shutdown: bool,
+}
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            level: 100,
+            off: false,
+            shutdown: false,
+        }
+    }
+}
+static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+impl Light {
+    fn bytes(self) -> [u8; 4] {
+        [self.level.min(100), self.off as u8, self.shutdown as u8, 1]
+    }
+    fn decode(b: [u8; 4]) -> Option<Self> {
+        (b[0] <= 100 && b[1] <= 1 && b[2] <= 1 && b[3] == 1).then_some(Self {
+            level: b[0],
+            off: b[1] != 0,
+            shutdown: b[2] != 0,
+        })
+    }
+    fn effective(self, off: bool, shutdown: bool) -> u8 {
+        if (off && self.off) || (shutdown && self.shutdown) {
+            0
+        } else {
+            self.level
+        }
+    }
+    pub fn target(self) -> u8 {
+        self.effective(
+            SCREEN_OFF.load(Ordering::Acquire),
+            SHUTTING_DOWN.load(Ordering::Acquire),
+        )
+    }
+    pub fn load() -> Option<Self> {
+        use std::io::Read;
+        let mut bytes = [0; 4];
+        File::open(root().ok()?.join(LIGHT_FILE))
+            .ok()?
+            .read_exact(&mut bytes)
+            .ok()?;
+        Self::decode(bytes)
+    }
+    pub fn save(self) -> Res<()> {
+        OpenOptions::new()
+            .access_mode(0x100002)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root()?.join(LIGHT_FILE))
+            .map_err(err)?
+            .write_all(&self.bytes())
+            .map_err(err)
+    }
+}
+// The first two words hold the live and offline light options.
+const RATE_OFFSET: u64 = 8;
+pub fn monitor_rate() -> Option<u32> {
+    use std::os::windows::fs::FileExt;
+    if cfg!(test) {
+        return None;
+    }
+    let mut b = [0u8; 1];
+    File::open(root().ok()?.join(LIGHT_FILE))
+        .ok()?
+        .seek_read(&mut b, RATE_OFFSET)
+        .ok()?;
+    let rate = u32::from(b[0]);
+    (1..=crate::clock::HZ as u32)
+        .contains(&rate)
+        .then_some(rate)
+}
+pub fn set_monitor_rate(rate: u32) -> Res<()> {
+    use std::os::windows::fs::FileExt;
+    if !(1..=crate::clock::HZ as u32).contains(&rate) {
+        return Err("Invalid refresh rate".into());
+    }
+    if cfg!(test) {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .access_mode(0x100002)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root()?.join(LIGHT_FILE))
+        .map_err(err)?;
+    if file.seek_write(&[rate as u8], RATE_OFFSET).map_err(err)? != 1 {
+        return Err("Refresh rate write failed".into());
+    }
+    Ok(())
+}
+pub fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+pub fn offline_options() -> Option<crate::offline::Options> {
+    use std::io::Read;
+    let mut b = [0; 8];
+    File::open(root().ok()?.join(LIGHT_FILE))
+        .ok()?
+        .read_exact(&mut b)
+        .ok()?;
+    crate::offline::Options::parse(u32::from_le_bytes(b[4..].try_into().ok()?)).ok()
+}
+pub fn exit_brightness(light: Option<Light>) -> Option<u8> {
+    if shutting_down() && light.is_some_and(|v| v.shutdown) {
+        return Some(0);
+    }
+    offline_options()
+        .map(|v| if v.mode == 2 { 0 } else { v.level })
+        .or_else(|| light.map(|v| v.target()))
+}
+fn init_light(dir: &Path) -> Res<()> {
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+    let path = dir.join(LIGHT_FILE);
+    if path.try_exists().map_err(err)? {
+        return Ok(());
+    }
+    // Only the four-byte settings file is writable by the interactive desktop.
+    secure(
+        "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;LS)(A;;0x12008b;;;IU)",
+        |sa| {
+            let h = unsafe {
+                CreateFileW(
+                    wide(&path).as_ptr(),
+                    0x40000000,
+                    FILE_SHARE_READ,
+                    sa,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                return Err(last());
+            }
+            let mut f = File::from(unsafe { OwnedHandle::from_raw_handle(h) });
+            f.write_all(&Light::default().bytes()).map_err(err)
+        },
+    )
+}
 fn secure<T>(acl: &str, create: impl FnOnce(&SECURITY_ATTRIBUTES) -> Res<T>) -> Res<T> {
     unsafe {
         let mut sd = null_mut();
@@ -630,6 +776,7 @@ fn install(scm: &Sc, existing: Option<&Sc>, dir: &Path, source: Option<&Path>) -
         for n in ["next.exe", "next.lxv", "next.lang"] {
             discard(&dir.join(n))?;
         }
+        init_light(dir)?;
         stage(dir, source)?;
         let mut restart = false;
         if let Some(s) = existing {
@@ -672,6 +819,7 @@ fn install(scm: &Sc, existing: Option<&Sc>, dir: &Path, source: Option<&Path>) -
     drop(lock);
     if result.is_err() && existing.is_none() {
         let _ = discard(&dir.join("update.lock"));
+        let _ = discard(&dir.join(LIGHT_FILE));
         let _ = fs::remove_dir(dir);
     }
     result
@@ -709,6 +857,33 @@ fn manage(action: Action) -> Res<()> {
         .open(dir.join("update.lock"))
         .map_err(err)?;
     match action {
+        Action::Offline(opt, src) => {
+            use std::os::windows::fs::FileExt;
+            let data = src
+                .map(|path| {
+                    valid_lxv(&path)?;
+                    crate::offline::prepare(&path, opt.mode)
+                })
+                .transpose()?;
+            let running = s.info()?.dwCurrentState == SERVICE_RUNNING;
+            if running {
+                s.stop()?;
+            }
+            let result = crate::offline::program(opt, data.as_deref()).and_then(|()| {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .open(dir.join(LIGHT_FILE))
+                    .map_err(err)?;
+                if f.seek_write(&opt.pack().to_le_bytes(), 4).map_err(err)? != 4 {
+                    return Err("LCD settings write failed".into());
+                }
+                Ok(())
+            });
+            if running {
+                s.start()?;
+            }
+            result
+        }
         Action::Start => s.start(),
         Action::Stop => s.stop(),
         Action::Uninstall => {
@@ -718,6 +893,7 @@ fn manage(action: Action) -> Res<()> {
             drop(lock);
             for n in [
                 EXE,
+                LIGHT_FILE,
                 MEDIA,
                 "next.exe",
                 "next.lxv",
@@ -748,6 +924,14 @@ pub fn elevate(action: Action) -> Res<()> {
         Action::Install(Some(src)) => {
             valid_lxv(&src)?;
             format!("--service-install \"{}\"", src.display())
+        }
+        Action::Offline(opt, src) => {
+            let mut command = format!("--service-offline {}", opt.pack());
+            if let Some(p) = src {
+                valid_lxv(&p)?;
+                command.push_str(&format!(" \"{}\"", p.display()));
+            }
+            command
         }
         Action::Start => "--service-start".into(),
         Action::Stop => "--service-stop".into(),
@@ -803,7 +987,7 @@ fn signal(h: usize, state: u32, error: bool) -> bool {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT
         } else {
             0
         },
@@ -818,9 +1002,32 @@ fn signal(h: usize, state: u32, error: bool) -> bool {
     };
     unsafe { SetServiceStatus(h as SERVICE_STATUS_HANDLE, &data) != 0 }
 }
-unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
+unsafe extern "system" fn control(code: u32, event: u32, data: *mut c_void, _: *mut c_void) -> u32 {
     match code {
+        SERVICE_CONTROL_POWEREVENT => {
+            use windows_sys::Win32::{
+                System::{
+                    Power::POWERBROADCAST_SETTING, SystemServices::GUID_CONSOLE_DISPLAY_STATE,
+                },
+                UI::WindowsAndMessaging::PBT_POWERSETTINGCHANGE,
+            };
+            if event == PBT_POWERSETTINGCHANGE && !data.is_null() {
+                let p = &*data.cast::<POWERBROADCAST_SETTING>();
+                if p.PowerSetting.data1 == GUID_CONSOLE_DISPLAY_STATE.data1
+                    && p.PowerSetting.data2 == GUID_CONSOLE_DISPLAY_STATE.data2
+                    && p.PowerSetting.data3 == GUID_CONSOLE_DISPLAY_STATE.data3
+                    && p.PowerSetting.data4 == GUID_CONSOLE_DISPLAY_STATE.data4
+                    && p.DataLength == 4
+                {
+                    SCREEN_OFF.store(p.Data[0] == 0, Ordering::Release);
+                }
+            }
+            0
+        }
         SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_STOP => {
+            if code == SERVICE_CONTROL_SHUTDOWN {
+                SHUTTING_DOWN.store(true, Ordering::Release);
+            }
             if let Ok(h) = SCM_STATUS.lock() {
                 if *h != 0 && !STOP.swap(true, Ordering::AcqRel) {
                     signal(*h, SERVICE_STOP_PENDING, false);
@@ -868,13 +1075,35 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
             let _ = DIAG.set(mapping);
         }
         report("服务启动，正在连接水冷屏");
-        play_from(&dir, play, &STOP, || {
+        use windows_sys::Win32::{
+            System::{
+                Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification},
+                SystemServices::GUID_CONSOLE_DISPLAY_STATE,
+            },
+            UI::WindowsAndMessaging::DEVICE_NOTIFY_SERVICE_HANDLE,
+        };
+        let mut notify = 0;
+        let result = play_from(&dir, play, &STOP, || {
             if signal(h, SERVICE_RUNNING, false) {
+                notify = RegisterPowerSettingNotification(
+                    h as _,
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_SERVICE_HANDLE,
+                );
+                if notify == 0 {
+                    report(&format!("Display notification: {}", last()));
+                } else {
+                    report("显示器状态监听已启用");
+                }
                 Ok(())
             } else {
                 Err(last())
             }
-        })
+        });
+        if notify != 0 {
+            UnregisterPowerSettingNotification(notify);
+        }
+        result
     })();
     if let Ok(mut handle) = SCM_STATUS.lock() {
         *handle = 0;
@@ -905,6 +1134,12 @@ pub fn dispatch(args: &[OsString], play: Play) -> Option<Res<()>> {
         return None;
     }
     Some(match (verb, args.len()) {
+        ("--service-offline", 2 | 3) => args[1]
+            .to_string_lossy()
+            .parse::<u32>()
+            .map_err(err)
+            .and_then(crate::offline::Options::parse)
+            .and_then(|opt| manage(Action::Offline(opt, args.get(2).map(PathBuf::from)))),
         ("--service-run", 1) => run(play),
         ("--service-install", 1) => manage(Action::Install(None)),
         ("--service-install", 2) => manage(Action::Install(Some(PathBuf::from(&args[1])))),
@@ -918,6 +1153,23 @@ pub fn dispatch(args: &[OsString], play: Play) -> Option<Res<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn light_modes() {
+        for off in [false, true] {
+            for shutdown in [false, true] {
+                let v = Light {
+                    level: 75,
+                    off,
+                    shutdown,
+                };
+                assert_eq!(Light::decode(v.bytes()), Some(v));
+                assert_eq!(v.effective(true, false), if off { 0 } else { 75 });
+                assert_eq!(v.effective(false, true), if shutdown { 0 } else { 75 });
+                assert_eq!(v.effective(false, false), 75);
+            }
+        }
+        assert!(Light::decode([101, 0, 0, 1]).is_none());
+    }
     #[test]
     fn status_ring_is_bounded_and_utf8() {
         let name = wide(format!(

@@ -55,6 +55,18 @@ const PREV: i32 = 64;
 const NEXT: i32 = 65;
 const DISPLAY: i32 = 66;
 const SERVICE: i32 = 67;
+const LIGHT: i32 = 68;
+const OFFLINE: i32 = 69;
+const MODE: i32 = 100;
+const MOON: i32 = 103;
+const CHOOSE: i32 = 104;
+const WATER: i32 = 105;
+const APPLY: i32 = 111;
+const UPLOAD: i32 = 112;
+const OFF_LEVEL: [u8; 5] = [0, 15, 30, 60, 100];
+const DIM_OFF: i32 = 97;
+const DIM_SHUT: i32 = 98;
+const LEVELS: [u8; 5] = [0, 25, 50, 75, 100];
 const INSTALL: i32 = 70;
 const RUN: i32 = 71;
 const HALT: i32 = 72;
@@ -63,7 +75,7 @@ const TILE: i32 = 80;
 const PAGE: usize = 9;
 const LARGE_TILE: i32 = 132;
 const SMALL_TILE: i32 = 88;
-const RATES: [u32; 6] = [5, 10, 15, 20, 25, 30];
+use crate::clock::RATES;
 const ANGLES: [u32; 4] = [0, 90, 180, 270];
 const BG: u32 = 0xf6f8fb;
 const PANEL: u32 = 0xffffff;
@@ -89,7 +101,7 @@ const SHOT_X: i32 = (WIDTH - SHOT) / 2;
 const SHOT_Y: i32 = 140;
 const SCREEN_D: i32 = 480;
 const RIM: i32 = 8;
-const ACTIVE_MS: u32 = 20;
+const ACTIVE_MS: u32 = 1000 / crate::clock::HZ as u32;
 const IDLE_MS: u32 = 130;
 const BAR: i32 = 588;
 const FRAME: i32 = 34;
@@ -169,7 +181,12 @@ fn controls(large: bool, mut f: impl FnMut(i32, &str, i32, i32, i32, i32)) {
     );
     row(
         DISPLAY,
-        &[tr("画面设置", "Display"), tr("系统服务", "Service")],
+        &[
+            tr("画面", "Display"),
+            tr("服务", "Service"),
+            tr("亮度", "Light"),
+            tr("脱机", "Offline"),
+        ],
         RIGHT,
         89,
         8,
@@ -223,6 +240,83 @@ fn controls(large: bool, mut f: impl FnMut(i32, &str, i32, i32, i32, i32)) {
         367,
         8,
         42,
+    );
+    row(
+        90,
+        &["0%", "25%", "50%", "75%", "100%"],
+        RIGHT,
+        202,
+        6,
+        FRAME,
+    );
+    row(
+        MODE,
+        &[
+            tr("待机图", "Wallpaper"),
+            tr("开机动画", "Boot loop"),
+            tr("熄屏", "Dark"),
+        ],
+        RIGHT,
+        183,
+        5,
+        FRAME,
+    );
+    row(
+        MOON,
+        &[tr("月亮待机图", "Moon"), tr("选择文件", "Choose file")],
+        RIGHT,
+        233,
+        8,
+        FRAME,
+    );
+    row(
+        106,
+        &["0%", "15%", "30%", "60%", "100%"],
+        RIGHT,
+        373,
+        5,
+        FRAME,
+    );
+    row(95, &["− 5%", "+ 5%"], RIGHT, 246, 8, TAB_H);
+    f(
+        DIM_OFF,
+        tr("显示器息屏时降至最低", "Dim on display off"),
+        RIGHT,
+        357,
+        COL,
+        46,
+    );
+    f(
+        DIM_SHUT,
+        tr("电脑关机时降至最低", "Dim on shutdown"),
+        RIGHT,
+        424,
+        COL,
+        46,
+    );
+    f(
+        WATER,
+        tr("待机水温", "Water temperature"),
+        RIGHT,
+        281,
+        COL,
+        40,
+    );
+    f(
+        APPLY,
+        tr("只应用设置", "Apply settings only"),
+        RIGHT,
+        510,
+        COL,
+        40,
+    );
+    f(
+        UPLOAD,
+        tr("写入设备并校验", "Write and verify"),
+        RIGHT,
+        562,
+        COL,
+        48,
     );
     f(LANGUAGE, tr("EN", "中文"), RIGHT - 245, 18, 80, 36);
     f(
@@ -347,11 +441,11 @@ fn thumbnail(file: &Path) -> Option<Photo> {
     Some(Photo { bgr, w, h })
 }
 
-struct Asset {
-    source: Source,
+pub(crate) struct Asset {
+    pub(crate) source: Source,
     name: String,
-    group: usize,
-    thumb: PathBuf,
+    pub(crate) group: usize,
+    pub(crate) thumb: PathBuf,
 }
 
 fn collect(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
@@ -388,7 +482,11 @@ fn collect(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn gallery(root: &Path) -> Vec<Asset> {
+pub(crate) fn gallery(root: &Path) -> Vec<Asset> {
+    let packaged = std::env::var_os("LUMAARC_ASSETS")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(crate::exe_dir);
     let thumbs = root.join("thumbs");
     let mut items = Vec::new();
     if ["Family.lxv", "Recovered.mp4", "Recovered.lxv"]
@@ -404,13 +502,22 @@ fn gallery(root: &Path) -> Vec<Asset> {
     }
     items.push(Asset {
         source: Source::Clock,
-        name: "系统时钟".into(),
+        name: "石墨时钟".into(),
         group: 1,
-        thumb: thumbs.join("Clock.jpg"),
+        thumb: PathBuf::new(),
+    });
+    items.push(Asset {
+        source: Source::Lime,
+        name: "青柠时钟".into(),
+        group: 1,
+        thumb: PathBuf::new(),
     });
     for (group, folder) in [(1, "built-in"), (2, "presets"), (3, "legacy")] {
         let mut paths = Vec::new();
         collect(&root.join(folder), 0, &mut paths);
+        if !cfg!(test) && paths.is_empty() && packaged != root {
+            collect(&packaged.join(folder), 0, &mut paths);
+        }
         if !cfg!(test) && group == 2 && paths.is_empty() {
             if let Some(app) = std::env::var_os("APPDATA") {
                 collect(
@@ -442,7 +549,10 @@ fn gallery(root: &Path) -> Vec<Asset> {
             } else {
                 stem.replace('_', " ")
             };
-            let thumb = thumbs.join(format!("{stem}.jpg"));
+            let mut thumb = thumbs.join(format!("{stem}.jpg"));
+            if !thumb.is_file() {
+                thumb = packaged.join("thumbs").join(format!("{stem}.jpg"));
+            }
             items.push(Asset {
                 source: Source::File(p),
                 name,
@@ -472,7 +582,7 @@ fn tile_label(name: &str) -> String {
 
 // Localize the gallery name, never the file path or a user's own import.
 impl Asset {
-    fn display_name(&self, compact: bool) -> String {
+    pub(crate) fn display_name(&self, compact: bool) -> String {
         let original = if compact {
             tile_label(&self.name)
         } else {
@@ -490,7 +600,8 @@ impl Asset {
         let name = tile_label(&self.name);
         let value = match name.as_str() {
             "上次动画" => "Last clip",
-            "系统时钟" => "Clock",
+            "石墨时钟" => "Graphite",
+            "青柠时钟" => "Lime",
             "全屏背景" => "Backdrop",
             "晨曦微澜" => "First Light",
             "极夜山岚" => "Polar Night",
@@ -561,12 +672,17 @@ struct Panel {
     status: RefCell<String>,
 
     service: RefCell<String>,
-    service_tab: Cell<bool>,
+    tab: Cell<i32>,
+    offline: Cell<crate::offline::Options>,
+    media: RefCell<[Option<PathBuf>; 2]>,
+    monitor_rate: Cell<u32>,
+    light: Cell<crate::service::Light>,
     assets: Vec<Asset>,
     filter: Cell<usize>,
     page: Cell<usize>,
     photos: RefCell<Vec<Option<Photo>>>,
     hover: Cell<i32>,
+    using_keys: Cell<bool>,
 }
 impl Panel {
     fn matching(&self) -> impl Iterator<Item = &Asset> {
@@ -589,16 +705,40 @@ impl Panel {
             self.matching()
                 .skip(self.page.get() * PAGE)
                 .take(PAGE)
-                .map(|a| thumbnail(&a.thumb)),
+                .map(|a| {
+                    if a.source.is_clock() {
+                        crate::clock::Clock::sample(a.source.lime())
+                            .ok()
+                            .map(|rgb| {
+                                let mut bgr = Vec::with_capacity(480 * 480 * 4);
+                                for p in rgb.as_chunks::<3>().0 {
+                                    bgr.extend_from_slice(&[p[2], p[1], p[0], 0]);
+                                }
+                                Photo {
+                                    bgr,
+                                    w: 480,
+                                    h: 480,
+                                }
+                            })
+                    } else {
+                        thumbnail(&a.thumb)
+                    }
+                }),
         );
     }
     fn allowed(&self, id: i32) -> bool {
         let cfg = self.settings.borrow();
         let status = self.service.borrow();
         match id {
+            OFFLINE => !self.playing.get(),
+            MOON | WATER => self.offline.get().mode == 0,
+            CHOOSE | 106..=110 => self.offline.get().mode != 2,
+            APPLY | UPLOAD => {
+                status.as_str() != "处理中" && (id == APPLY || self.offline_source().is_some())
+            }
             20..=25 | 50..=54 | 30..=33 if locked(&cfg.source) => false,
-            20..=25 => cfg.source != Source::Clock && !still(&cfg.source),
-            50..=52 | 54 => cfg.source != Source::Clock,
+            20..=25 => !still(&cfg.source),
+            50..=52 | 54 => !cfg.source.is_clock(),
             53 => crate::media::overlay_index(&cfg.source).is_some(),
             60..=63 => {
                 id == FILTER
@@ -622,8 +762,10 @@ impl Panel {
     }
     fn shown(&self, id: i32) -> bool {
         match id {
-            20..=41 | 50..=54 => !self.service_tab.get(),
-            70..=73 => self.service_tab.get(),
+            20..=41 | 50..=54 => self.tab.get() == DISPLAY,
+            70..=73 => self.tab.get() == SERVICE,
+            90..=98 => self.tab.get() == LIGHT,
+            100..=112 => self.tab.get() == OFFLINE,
             60..=63 => self.has_collections(),
             80..=88 => self.tile(id).is_some(),
             _ => true,
@@ -781,6 +923,31 @@ impl Panel {
         }
     }
 
+    fn offline_source(&self) -> Option<Settings> {
+        let mode = self.offline.get().mode as usize;
+        let path = self.media.borrow().get(mode)?.clone();
+        let source = match path {
+            Some(p) => Source::File(p),
+            None if mode == 0 => Source::Clock,
+            _ => return None,
+        };
+        Some(Settings {
+            source,
+            overlay: 0,
+            rotation: 0,
+            fps: self.settings.borrow().fps,
+        })
+    }
+    unsafe fn offline_preview(&self, hwnd: HWND) {
+        let action = match self.offline_source() {
+            Some(s) if s.source.is_clock() => Action::StandbyPreview(false),
+            Some(s) if self.offline.get().mode == 0 => Action::StillPreview(s),
+            Some(s) => Action::Preview(s),
+            None => Action::StandbyPreview(true),
+        };
+        self.send(hwnd, action);
+        self.update_controls(hwnd);
+    }
     unsafe fn activate(&self, hwnd: HWND, id: i32, dropped: Option<PathBuf>) {
         let mut cfg = self.settings.borrow().clone();
 
@@ -788,6 +955,24 @@ impl Panel {
             return;
         }
         let mut source = None;
+        if self.tab.get() == OFFLINE && (id == FILE || (80..=88).contains(&id)) {
+            let p = if id == FILE {
+                dropped.or_else(|| pick_file(hwnd))
+            } else {
+                self.tile(id)
+                    .and_then(|a| crate::media::input_path(&a.source).ok())
+            };
+            if let (Some(path), Some(slot)) = (
+                p,
+                self.media
+                    .borrow_mut()
+                    .get_mut(self.offline.get().mode as usize),
+            ) {
+                *slot = Some(path);
+            }
+            self.offline_preview(hwnd);
+            return;
+        }
         match id {
             LANGUAGE => {
                 let result = set_en(!is_en());
@@ -821,8 +1006,80 @@ impl Panel {
             RUN => return self.send(hwnd, Action::ServiceStart),
             HALT => return self.send(hwnd, Action::ServiceStop),
             REMOVE => return self.send(hwnd, Action::Uninstall),
-            DISPLAY | SERVICE => {
-                self.service_tab.set(id == SERVICE);
+            90..=98 => {
+                let mut next = self.light.get();
+                match id {
+                    90..=94 => next.level = LEVELS[(id - 90) as usize],
+                    95 => next.level = next.level.saturating_sub(5),
+                    96 => next.level = (next.level + 5).min(100),
+                    DIM_OFF => next.off = !next.off,
+                    DIM_SHUT => next.shutdown = !next.shutdown,
+                    _ => return,
+                }
+                if !cfg!(test) {
+                    if let Err(e) = next.save() {
+                        MessageBoxW(
+                            hwnd,
+                            wide(&format!(
+                                "{}\n{e}",
+                                tr(
+                                    "请先在系统服务中保存当前画面。",
+                                    "Save the display in Service first."
+                                )
+                            ))
+                            .as_ptr(),
+                            wide(title()).as_ptr(),
+                            MB_OK | MB_ICONERROR,
+                        );
+                        return;
+                    }
+                }
+                self.light.set(next);
+                self.update_controls(hwnd);
+                return;
+            }
+            100..=112 => {
+                let mut opt = self.offline.get();
+                match id {
+                    100..=102 => opt.mode = (id - MODE) as u8,
+                    MOON => self.media.borrow_mut()[0] = None,
+                    CHOOSE => {
+                        if let Some(path) = pick_file(hwnd) {
+                            self.media.borrow_mut()[opt.mode as usize] = Some(path)
+                        } else {
+                            return;
+                        }
+                    }
+                    WATER => opt.temp = !opt.temp,
+                    106..=110 => opt.level = OFF_LEVEL[(id - 106) as usize],
+                    APPLY | UPLOAD => {
+                        let src = if id == UPLOAD {
+                            self.offline_source()
+                        } else {
+                            None
+                        };
+                        self.service.replace("处理中".into());
+                        self.update_controls(hwnd);
+                        return self.send(hwnd, Action::Offline(opt, src));
+                    }
+                    _ => return,
+                }
+                self.offline.set(opt);
+                if id <= CHOOSE {
+                    self.offline_preview(hwnd)
+                } else {
+                    self.update_controls(hwnd)
+                }
+                return;
+            }
+            DISPLAY | SERVICE | LIGHT | OFFLINE => {
+                let prev = self.tab.replace(id);
+                if id == OFFLINE {
+                    return self.offline_preview(hwnd);
+                }
+                if prev == OFFLINE {
+                    self.send(hwnd, Action::Preview(cfg.clone()));
+                }
                 // Hidden GUI tests use simulated service states and no live SCM.
                 #[cfg(not(test))]
                 if id == SERVICE {
@@ -866,6 +1123,28 @@ impl Panel {
                     return;
                 }
                 source = Some(Source::File(path));
+            }
+            20..=25 if cfg.source.is_clock() => {
+                let rate = RATES[(id - FPS) as usize];
+                match crate::service::set_monitor_rate(rate) {
+                    Ok(()) => {
+                        self.monitor_rate.set(rate);
+                        self.update_controls(hwnd);
+                    }
+                    Err(e) => {
+                        MessageBoxW(
+                            hwnd,
+                            wide(&format!(
+                                "{}\n{e}",
+                                tr("未能保存刷新率", "Could not save refresh rate")
+                            ))
+                            .as_ptr(),
+                            wide(title()).as_ptr(),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+                return;
             }
             20..=25 => cfg.fps = RATES[(id - FPS) as usize],
             30..=33 => cfg.rotation = ANGLES[(id - ROTATION) as usize],
@@ -1241,7 +1520,7 @@ impl Panel {
             c.icon(
                 mid,
                 mid,
-                if asset.source == Source::Clock {
+                if asset.source.is_clock() {
                     "\u{e917}"
                 } else {
                     "\u{e8b9}"
@@ -1277,11 +1556,21 @@ impl Panel {
         let cfg = self.settings.borrow();
         let ok = self.allowed(id);
         let active = match id {
+            20..=25 if cfg.source.is_clock() => {
+                self.monitor_rate.get() == RATES[(id - FPS) as usize]
+            }
             20..=25 => cfg.fps == RATES[(id - FPS) as usize] && ok,
             30..=33 => cfg.rotation == ANGLES[(id - ROTATION) as usize] && ok,
             50..=54 => cfg.overlay == (id - OVERLAY) as u32 && ok,
             60..=63 => self.filter.get() == (id - FILTER) as usize,
-            DISPLAY | SERVICE => self.service_tab.get() == (id == SERVICE),
+            DISPLAY | SERVICE | LIGHT | OFFLINE => self.tab.get() == id,
+            100..=102 => self.offline.get().mode == (id - MODE) as u8,
+            106..=110 => self.offline.get().level == OFF_LEVEL[(id - 106) as usize],
+            MOON => self.offline.get().mode == 0 && self.media.borrow()[0].is_none(),
+            WATER => self.offline.get().temp,
+            90..=94 => self.light.get().level == LEVELS[(id - 90) as usize],
+            DIM_OFF => self.light.get().off,
+            DIM_SHUT => self.light.get().shutdown,
             80..=88 => self.tile(id).is_some_and(|a| a.source == cfg.source),
             _ => false,
         };
@@ -1292,7 +1581,7 @@ impl Panel {
         if (80..=88).contains(&id) {
             self.tile_button(&c, id, r, active, hot);
         } else {
-            let action = matches!(id, START | INSTALL);
+            let action = matches!(id, START | INSTALL | UPLOAD);
             let (bg, line, fg) = if !ok {
                 (0xf6f8fb, 0xf6f8fb, FAINT)
             } else if action {
@@ -1319,7 +1608,7 @@ impl Panel {
             };
             c.round(
                 r,
-                if matches!(id,FILTER..=SERVICE|20..=33|FILE|TRAY|BACKGROUND|LANGUAGE) {
+                if matches!(id,FILTER..=OFFLINE|20..=33|FILE|TRAY|BACKGROUND|LANGUAGE) {
                     18
                 } else {
                     RAD
@@ -1330,7 +1619,18 @@ impl Panel {
             let mut txt = [0u16; 64];
             let len = GetWindowTextW(di.hwndItem, txt.as_mut_ptr(), txt.len() as i32);
             let caption = String::from_utf16_lossy(&txt[..len as usize]);
-            let label = if id == START && self.playing.get() {
+            let toggle;
+            let label = if matches!(id, DIM_OFF | DIM_SHUT | WATER) {
+                toggle = format!(
+                    "{caption}     {}",
+                    if active {
+                        tr("已开启", "On")
+                    } else {
+                        tr("已关闭", "Off")
+                    }
+                );
+                &toggle
+            } else if id == START && self.playing.get() {
                 tr("重新推送", "Restart display")
             } else {
                 &caption
@@ -1383,7 +1683,8 @@ impl Panel {
                 c.label(text_box, label, size, weight, fg, DT_CENTER);
             }
         }
-        if di.itemState & ODS_FOCUS != 0
+        if self.using_keys.get()
+            && di.itemState & ODS_FOCUS != 0
             && di.itemState & windows_sys::Win32::UI::Controls::ODS_NOFOCUSRECT == 0
         {
             let mut focus = r;
@@ -1396,7 +1697,7 @@ impl Panel {
     unsafe fn display_info(&self, c: &Canvas) {
         let s = c.1;
         let cfg = self.settings.borrow();
-        let clock = cfg.source == Source::Clock;
+        let clock = cfg.source.is_clock();
         let dial = matches!(&cfg.source,Source::File(p) if crate::dials::identify(p).is_some());
         let lxv = locked(&cfg.source);
         let title = |y, symbol: &str, t: &str, v: &str| {
@@ -1415,7 +1716,7 @@ impl Panel {
             "\u{e8fd}",
             tr("实时叠加", "Live stats"),
             if clock {
-                tr("每秒刷新", "Every second")
+                ""
             } else if lxv {
                 tr("随文件", "From file")
             } else if cfg.overlay != 0 {
@@ -1432,7 +1733,10 @@ impl Panel {
                 "LXV uses the settings saved in the file.",
             )
         } else if clock {
-            tr("时钟、CPU 和内存用量", "Time, CPU load and memory usage")
+            tr(
+                "CPU 和 RAM 同步刷新，点击即保存",
+                "CPU and RAM · Auto-saved",
+            )
         } else {
             match cfg.overlay {
                 0 if dial => tr("保留实时指针，隐藏系统读数", "Show clock hands only"),
@@ -1456,12 +1760,17 @@ impl Panel {
             }
         };
         c.label(s.rect(RIGHT, 281, COL, 26), hint, 13, false, MUTED, DT_LEFT);
+        let rate_label = format!("{} Hz", self.monitor_rate.get());
         title(
             339,
             "\u{e916}",
-            tr("内容帧率", "Frame rate"),
             if clock {
-                tr("每秒 1 帧", "1 fps")
+                tr("监控刷新率", "CPU / RAM rate")
+            } else {
+                tr("内容帧率", "Frame rate")
+            },
+            if clock {
+                &rate_label
             } else if still(&cfg.source) {
                 tr("静态背景", "Static image")
             } else if lxv {
@@ -1618,16 +1927,30 @@ impl Panel {
         c.preview(self.frame.borrow().as_deref());
         let cfg = self.settings.borrow();
         let item = self.assets.iter().find(|a| a.source == cfg.source);
-        let name = item
-            .map(|a| a.display_name(false))
-            .unwrap_or_else(|| match &cfg.source {
-                Source::File(p) => p
+        let name = if self.tab.get() == OFFLINE {
+            match self.offline_source().map(|s| s.source) {
+                Some(Source::File(path)) => path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                _ => tr("本地素材", "Local media").to_string(),
-            });
+                Some(_) => tr("月亮待机图", "Moon standby").into(),
+                None if self.offline.get().mode == 1 => {
+                    tr("选择开机动画", "Choose a boot animation").into()
+                }
+                _ => tr("脱机熄屏", "Display off").into(),
+            }
+        } else {
+            item.map(|a| a.display_name(false))
+                .unwrap_or_else(|| match &cfg.source {
+                    Source::File(p) => p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => tr("本地素材", "Local media").to_string(),
+                })
+        };
         c.label(
             s.rect(SHOT_X, BAR - 20, SHOT, 40),
             &name,
@@ -1636,8 +1959,50 @@ impl Panel {
             INK,
             DT_CENTER,
         );
-        if self.service_tab.get() {
+        if self.tab.get() == SERVICE {
             self.service_info(&c);
+        } else if self.tab.get() == OFFLINE {
+            c.heading(RIGHT, 155, "\u{e7f4}", tr("脱机显示", "Offline display"));
+            c.heading(RIGHT, 348, "\u{e706}", tr("待机亮度", "Standby level"));
+            let note = match self.offline.get().mode {
+                0 if self.light.get().shutdown => tr(
+                    "关机降亮度已开启，关机时背光会熄灭。可在亮度页关闭该联动。",
+                    "Shutdown dimming turns off the backlight. Change it under Light.",
+                ),
+                0 => tr(
+                    "写入后替换待机图。无实时推送时显示，需要冷头供电。",
+                    "Replaces the wallpaper. The cooler needs power to display it.",
+                ),
+                1 => tr(
+                    "写入后替换开机动画，脱机循环播放。固件可能重置亮度。",
+                    "Replaces the boot loop. Firmware may reset brightness.",
+                ),
+                _ => tr(
+                    "停止推送后关闭背光，保留已有素材。",
+                    "Turns off the backlight when idle. Keeps both media files.",
+                ),
+            };
+            c.label(
+                s.rect(RIGHT, 426, COL, 73),
+                note,
+                14,
+                false,
+                MUTED,
+                DT_WORDBREAK,
+            );
+        } else if self.tab.get() == LIGHT {
+            c.heading(RIGHT, 165, "\u{e706}", tr("屏幕亮度", "LCD brightness"));
+            c.label(
+                s.rect(EDGE - 75, 148, 75, 34),
+                &format!("{}%", self.light.get().level),
+                18,
+                true,
+                PRIMARY,
+                DT_RIGHT,
+            );
+            c.fill(s.rect(RIGHT, 309, COL, 1), RULE);
+            c.heading(RIGHT, 333, "\u{e945}", tr("自动调节", "Automatic dimming"));
+            c.label(s.rect(RIGHT,495,COL,112),tr("服务运行时，息屏或关机可将背光降到 0%。亮屏或开机后恢复上方设置。","The service dims to 0% on display off or shutdown and restores your level on wake or startup."),14,false,MUTED,DT_WORDBREAK);
         } else {
             self.display_info(&c);
         }
@@ -1906,11 +2271,26 @@ impl Panel {
             timer_ms: Cell::new(0),
             status: RefCell::new(String::new()),
             service: RefCell::new(String::new()),
-            service_tab: Cell::new(false),
+            tab: Cell::new(DISPLAY),
+            offline: Cell::new(if cfg!(test) {
+                Default::default()
+            } else {
+                crate::service::offline_options().unwrap_or_default()
+            }),
+            media: RefCell::new([None, None]),
+            monitor_rate: Cell::new(
+                crate::service::monitor_rate().unwrap_or(crate::clock::HZ as u32),
+            ),
+            light: Cell::new(if cfg!(test) {
+                Default::default()
+            } else {
+                crate::service::Light::load().unwrap_or_default()
+            }),
             filter: Cell::new(0),
             page: Cell::new(page),
             assets,
             photos: RefCell::new(Vec::new()),
+            using_keys: Cell::new(false),
             hover: Cell::new(0),
         };
         panel.load_page();
@@ -1989,6 +2369,18 @@ impl Panel {
                     Err(error.to_string())
                 };
             }
+            if matches!(
+                msg.message,
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN
+            ) {
+                let keys = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if self.using_keys.replace(keys) != keys {
+                    let focus = GetFocus();
+                    if !focus.is_null() {
+                        InvalidateRect(focus, null(), 0);
+                    }
+                }
+            }
             if msg.message == WM_KEYDOWN
                 && msg.wParam == VK_RETURN as usize
                 && GetParent(msg.hwnd) == hwnd
@@ -2031,10 +2423,22 @@ fn scaled_layout() {
     let (w, h) = unsafe { fitted.size() };
     assert!(w <= monitor.right && h <= monitor.bottom);
     for scale in [Scale(96), Scale(120), fitted, Scale(144), Scale(192)] {
-        for (large, service) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (large, tab) in [
+            (false, DISPLAY),
+            (true, DISPLAY),
+            (false, SERVICE),
+            (true, SERVICE),
+            (true, OFFLINE),
+            (false, OFFLINE),
+            (true, LIGHT),
+            (false, LIGHT),
+        ] {
             let mut regions = Vec::<(i32, RECT)>::new();
             controls(large, |id, _, x, y, w, h| {
-                if (service && matches!(id,20..=41|50..=54)) || (!service && matches!(id, 70..=73))
+                if (tab != DISPLAY && matches!(id,20..=41|50..=54))
+                    || (tab != SERVICE && matches!(id, 70..=73))
+                    || (tab != LIGHT && matches!(id, 90..=98))
+                    || (tab != OFFLINE && matches!(id, 100..=112))
                 {
                     return;
                 }
@@ -2108,7 +2512,7 @@ fn hidden_panel() {
             (
                 clock_cfg,
                 clock_frame,
-                "系统时钟 · 每秒更新　点击「开始推送」在水冷屏显示",
+                "系统时钟 · 30 fps　点击「开始推送」在水冷屏显示",
             )
         };
         let address = frame.as_ptr();
@@ -2133,6 +2537,18 @@ fn hidden_panel() {
                 hh,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
             );
+            if std::env::var_os("LX800_TEST_OFFLINE").is_some() {
+                panel.status.replace("脱机预览 · 不影响实屏".into());
+                panel.tab.set(OFFLINE);
+                let mut jpg = Vec::new();
+                crate::media::encode(&crate::clock::standby().unwrap(), 0, &mut jpg).unwrap();
+                panel
+                    .frame
+                    .replace(Some(crate::media::preview(&jpg, 0).unwrap()));
+            }
+            if std::env::var_os("LX800_TEST_LIGHT").is_some() {
+                panel.tab.set(LIGHT);
+            }
             panel.layout(hwnd, false).unwrap();
             let dc = CreateCompatibleDC(null_mut());
             let (w, h) = (s.px(WIDTH), s.px(HEIGHT));
@@ -2218,6 +2634,13 @@ fn hidden_panel() {
             rx.recv_timeout(std::time::Duration::from_secs(1))
                 .expect("missing UI action")
         };
+        panel.tab.set(DISPLAY);
+        if panel.settings.borrow().source.is_clock() {
+            assert!(panel.allowed(FPS + 1));
+            SendMessageW(hwnd, WM_COMMAND, (FPS + 1) as usize, 0);
+            assert_eq!(panel.monitor_rate.get(), 10);
+            assert!(rx.try_recv().is_err());
+        }
         SendMessageW(hwnd, WM_COMMAND, HISTORY as usize, 0);
         assert!(matches!(
             next(),
@@ -2238,8 +2661,31 @@ fn hidden_panel() {
             next(),
             Action::Preview(Settings { overlay: 2, .. })
         ));
+        SendMessageW(hwnd, WM_COMMAND, OFFLINE as usize, 0);
+        assert!(matches!(next(), Action::StandbyPreview(false)));
+        assert!(panel.allowed(UPLOAD));
+        SendMessageW(hwnd, WM_COMMAND, 101, 0);
+        assert!(matches!(next(), Action::StandbyPreview(true)));
+        assert!(!panel.allowed(UPLOAD));
+        SendMessageW(hwnd, WM_COMMAND, 102, 0);
+        assert!(matches!(next(), Action::StandbyPreview(true)));
+        assert!(!panel.allowed(CHOOSE));
+        SendMessageW(hwnd, WM_COMMAND, DISPLAY as usize, 0);
+        assert!(matches!(next(), Action::Preview(_)));
+        SendMessageW(hwnd, WM_COMMAND, LIGHT as usize, 0);
+        for id in [92, 95, DIM_OFF, DIM_SHUT] {
+            SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
+        }
+        assert_eq!(
+            panel.light.get(),
+            crate::service::Light {
+                level: 45,
+                off: true,
+                shutdown: true
+            }
+        );
         SendMessageW(hwnd, WM_COMMAND, SERVICE as usize, 0);
-        assert!(panel.service_tab.get() && panel.shown(INSTALL) && !panel.shown(START));
+        assert!(panel.tab.get() == SERVICE && panel.shown(INSTALL) && !panel.shown(START));
         SendMessageW(hwnd, WM_COMMAND, INSTALL as usize, 0);
         assert!(matches!(
             next(),

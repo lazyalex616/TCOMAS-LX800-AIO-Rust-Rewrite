@@ -1,17 +1,20 @@
 #![windows_subsystem = "windows"]
 mod background;
+mod boot;
 mod clock;
 mod device;
 mod dials;
 mod frequencies;
 mod gui;
 mod i18n;
+mod offline;
 mod service;
 use i18n::{localize, tr};
 use std::sync::atomic::{AtomicBool, Ordering};
 mod media;
 mod overlay;
 mod pacer;
+mod panel;
 use media::Res;
 use std::{
     fs,
@@ -27,7 +30,35 @@ use std::{
 pub enum Source {
     History,
     Clock,
+    Lime,
     File(PathBuf),
+}
+impl Source {
+    fn is_clock(&self) -> bool {
+        matches!(self, Self::Clock | Self::Lime)
+    }
+    fn key(&self) -> String {
+        match self {
+            Self::History => "history".into(),
+            Self::Clock => "clock".into(),
+            Self::Lime => "lime".into(),
+            Self::File(p) => p.to_string_lossy().into_owned(),
+        }
+    }
+    fn parse(key: &str) -> Option<Self> {
+        match key {
+            "history" => Some(Self::History),
+            "clock" => Some(Self::Clock),
+            "lime" => Some(Self::Lime),
+            file => {
+                let p = PathBuf::from(file);
+                (p.is_absolute() && p.is_file()).then_some(Self::File(p))
+            }
+        }
+    }
+    fn lime(&self) -> bool {
+        *self == Self::Lime
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -50,6 +81,12 @@ fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 fn home() -> PathBuf {
+    std::env::var_os("LUMAARC_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(exe_dir)
+}
+fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .unwrap()
         .parent()
@@ -62,6 +99,9 @@ pub enum Action {
     Stop,
     Quit,
     Install(Settings),
+    Offline(offline::Options, Option<Settings>),
+    StandbyPreview(bool),
+    StillPreview(Settings),
     Background(Settings),
     ServiceStart,
     ServiceStop,
@@ -113,17 +153,7 @@ impl Settings {
         let result = (|| -> Option<Self> {
             let value: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(settings_path()).ok()?).ok()?;
-            let source = match value["source"].as_str()? {
-                "history" => Source::History,
-                "clock" => Source::Clock,
-                file => {
-                    let p = PathBuf::from(file);
-                    if !p.is_absolute() || !p.is_file() {
-                        return None;
-                    }
-                    Source::File(p)
-                }
-            };
+            let source = Source::parse(value["source"].as_str()?)?;
             let cfg = Self {
                 overlay: value["overlay"]
                     .as_u64()
@@ -144,11 +174,7 @@ impl Settings {
         cfg
     }
     fn save(&self) -> Res<()> {
-        let src = match &self.source {
-            Source::History => "history".to_string(),
-            Source::Clock => "clock".to_string(),
-            Source::File(p) => p.to_string_lossy().into_owned(),
-        };
+        let src = self.source.key();
         fs::write(
             settings_path(),
             serde_json::json!({"source":src,"fps":self.fps,"rotation":self.rotation,"overlay":self.overlay}).to_string(),
@@ -181,7 +207,7 @@ impl SampleTiming {
         self.count += 1;
     }
     fn report(&mut self) -> Option<String> {
-        if self.count < 60 {
+        if self.count < 60 || self.total < Duration::from_secs(29) {
             return None;
         }
         let result = format!(
@@ -215,17 +241,20 @@ struct Player {
 impl Player {
     fn load(cfg: &Settings, one: bool, progress: impl FnMut(u32) -> Res<()>) -> Res<Self> {
         cfg.check()?;
-        let clip = if cfg.source == Source::Clock {
+        let clip = if cfg.source.is_clock() {
             None
         } else {
             Some(media::load(cfg, one, None, progress)?)
         };
-        Self::from_clip(clip, cfg.rotation)
+        Self::with_style(clip, cfg.rotation, cfg.source.lime())
     }
     fn from_clip(clip: Option<media::Clip>, rotation: u32) -> Res<Self> {
+        Self::with_style(clip, rotation, false)
+    }
+    fn with_style(clip: Option<media::Clip>, rotation: u32, lime: bool) -> Res<Self> {
         if let Some(c) = &clip {
             if c.layer == 15 {
-                return Self::from_clip(None, c.angle);
+                return Self::with_style(None, c.angle, c.dial == 1);
             }
         }
         let (angle, layer, dial) = clip
@@ -237,7 +266,7 @@ impl Player {
             Some(overlay::Overlay::new(layer)?)
         };
         let clock = if clip.is_none() {
-            Some(clock::Clock::new())
+            Some(clock::Clock::new(lime))
         } else {
             None
         };
@@ -269,12 +298,14 @@ impl Player {
             }
             return format!("{} 帧 · {} fps", c.count, c.fps);
         }
-        "系统时钟 · 每秒更新".into()
+        format!("系统时钟 · {} fps", clock::HZ)
     }
     fn frame(&mut self, elapsed: Duration) -> Res<()> {
         // Never derive sensor timing from the video frame number. The media
         // can repeat in 4.45 s, which is not a multiple of half a second.
-        let slot = if self.overlay.is_some() {
+        let slot = if self.clock.is_some() {
+            (elapsed.as_nanos() * clock::HZ as u128 / 1_000_000_000) as u64
+        } else if self.overlay.is_some() {
             elapsed.as_millis() as u64 / SENSOR_MS
         } else {
             elapsed.as_secs()
@@ -283,8 +314,12 @@ impl Player {
         self.slot = slot;
         if let Some(clock) = &mut self.clock {
             if refresh {
+                let sample = clock.sample_due(slot);
+                if sample {
+                    self.timing.record(Instant::now());
+                }
                 media::encode_buffered(
-                    &clock.render()?,
+                    &clock.render(sample)?,
                     self.angle,
                     &mut self.jpeg,
                     &mut self.rotation_buffer,
@@ -322,6 +357,22 @@ impl Player {
             media::encode_buffered(&rgb, self.angle, &mut self.jpeg, &mut self.rotation_buffer)?;
         }
         Ok(())
+    }
+    fn masked_jpeg(&self) -> Res<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut rgb = media::rotate(&media::decode(&self.jpeg)?, 360 - self.angle);
+        // Only the preview needs a mask. On the hardware the round panel
+        // itself clips the square JPEG at this same diameter.
+        for (i, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let dx = (i % 480) as f32 - 239.5;
+            let dy = (i / 480) as f32 - 239.5;
+            let coverage = (240.5 - dx.hypot(dy)).clamp(0., 1.);
+            for c in pixel {
+                *c = (*c as f32 * coverage).round() as u8;
+            }
+        }
+        media::encode(&rgb, 0, &mut bytes)?;
+        Ok(bytes)
     }
     fn preview(&self) -> Res<Vec<u8>> {
         media::preview(&self.jpeg, self.angle)
@@ -361,7 +412,12 @@ fn active(
         }
     }
     if !live {
-        let action = if st.lock().unwrap().service == "运行中" {
+        let action = if p.clock.is_some() {
+            tr(
+                "CPU 和 RAM 刷新率点选即生效",
+                "CPU and RAM refresh changes apply immediately",
+            )
+        } else if st.lock().unwrap().service == "运行中" {
             "更新实屏请在「系统服务」中保存"
         } else if background::Signal::running() {
             "无托盘播放中，点击「停止」可退出后台"
@@ -401,7 +457,8 @@ fn active(
                 }
                 status(st, true, msg);
             }
-            if (started || last_preview.elapsed() >= Duration::from_millis(42))
+            if (started
+                || last_preview.elapsed() >= Duration::from_nanos(1_000_000_000 / clock::HZ))
                 && st.lock().unwrap().visible
             {
                 set_preview(st, p.preview()?);
@@ -433,7 +490,7 @@ fn preview_loop(
     let rate = p
         .clip
         .as_ref()
-        .map_or(1, |c| if c.count == 1 { 1 } else { c.fps as u64 });
+        .map_or(clock::HZ, |c| if c.count == 1 { 1 } else { c.fps as u64 });
     let mut last = None;
     loop {
         let elapsed = start.elapsed();
@@ -481,6 +538,9 @@ fn stream(
         None
     };
     let start = Instant::now();
+    let mut light = if live { service::Light::load() } else { None };
+    let mut check = Instant::now();
+    let mut last_light = None;
     let mut sent = 0u64;
     let mut tick = 1;
     let mut bytes = 0u64;
@@ -494,7 +554,20 @@ fn stream(
         p.frame(elapsed)?;
         if let Some(d) = dev.as_mut() {
             d.send(&p.jpeg)?;
-            reply = d.handshake_received()
+            reply = d.handshake_received();
+            if check.elapsed() >= Duration::from_millis(250) {
+                light = service::Light::load().or(light);
+                check = Instant::now();
+            }
+            if let Some(level) = light.map(|v| v.target()) {
+                if last_light != Some(level) {
+                    match d.brightness(level) {
+                        Ok(()) => service::report(&format!("LCD {level}%")),
+                        Err(e) => service::report(&format!("LCD: {e}")),
+                    }
+                    last_light = Some(level);
+                }
+            }
         }
         observe(p, sent == 0, reply)?;
         if let Some(summary) = p.timing.report() {
@@ -503,11 +576,19 @@ fn stream(
         sent += 1;
         bytes += p.jpeg.len() as u64;
         let now = start.elapsed();
-        let (deadline, n) = next_tick(now, tick, 30);
+        let (deadline, n) = next_tick(now, tick, if p.clock.is_some() { clock::HZ } else { 30 });
         tick = n;
         pace.wait(deadline.saturating_sub(now))
     }
     if let Some(d) = dev.as_mut() {
+        if let Some(target) = service::exit_brightness(light) {
+            if last_light != Some(target) {
+                d.brightness(target)?;
+            }
+        }
+        if service::shutting_down() {
+            thread::sleep(Duration::from_millis(650));
+        }
         d.finish()?
     }
     Ok(format!(
@@ -584,8 +665,8 @@ fn manage(
                         .as_nanos()
                 ));
                 status(st, false, "准备本地服务素材…");
-                if cfg.source == Source::Clock {
-                    media::store_clock(&path, cfg.rotation)?;
+                if cfg.source.is_clock() {
+                    media::store_clock(&path, cfg.rotation, cfg.source.lime())?;
                 } else {
                     let clip = media::load(&cfg, false, Some(&path), |_| {
                         if let Ok(a) = rx.try_recv() {
@@ -615,7 +696,10 @@ fn manage(
 }
 fn next_tick(elapsed: Duration, requested: u64, hz: u64) -> (Duration, u64) {
     let tick = requested.max((elapsed.as_nanos() * hz as u128 / 1_000_000_000) as u64 + 1);
-    (Duration::from_nanos(tick * 1_000_000_000 / hz), tick + 1)
+    (
+        Duration::from_nanos((tick * 1_000_000_000).div_ceil(hz)),
+        tick + 1,
+    )
 }
 fn launch_background(cfg: &Settings, st: &Shared) -> Res<()> {
     use std::os::windows::process::CommandExt;
@@ -685,6 +769,65 @@ fn worker(rx: Receiver<Action>, st: Shared) {
                     },
                 )
             }
+            Action::StillPreview(s) => {
+                let result = media::load(&s, true, None, |_| Ok(())).and_then(|mut c| {
+                    let mut data = Vec::new();
+                    c.next(&mut data)?;
+                    let angle = if c.layer == 0 && c.dial == 0 {
+                        c.angle
+                    } else {
+                        0
+                    };
+                    media::preview(&data, angle)
+                });
+                match result {
+                    Ok(frame) => {
+                        set_preview(&st, frame);
+                        status(
+                            &st,
+                            false,
+                            tr("待机图预览 · 使用首帧", "Wallpaper preview · First frame"),
+                        )
+                    }
+                    Err(e) => status(&st, false, e),
+                }
+            }
+            Action::StandbyPreview(black) => {
+                let image = if black {
+                    Ok(vec![0; 480 * 480 * 3])
+                } else {
+                    clock::standby()
+                };
+                match image.and_then(|rgb| {
+                    let mut jpg = Vec::new();
+                    media::encode(&rgb, 0, &mut jpg)?;
+                    media::preview(&jpg, 0)
+                }) {
+                    Ok(buf) => {
+                        set_preview(&st, buf);
+                        status(
+                            &st,
+                            false,
+                            tr(
+                                "脱机预览 · 不影响实屏",
+                                "Offline preview · Display unchanged",
+                            ),
+                        );
+                    }
+                    Err(e) => status(&st, false, e),
+                }
+            }
+            Action::Offline(opt, source) => {
+                st.lock().unwrap().service = "处理中".into();
+                status(
+                    &st,
+                    false,
+                    tr("准备脱机设置…", "Preparing offline settings…"),
+                );
+                let res = offline::apply(opt, source, &st);
+                st.lock().unwrap().service = service_status().into();
+                status(&st, false, res.unwrap_or_else(|e| e));
+            }
             Action::Quit => break,
             Action::Background(cfg) => {
                 if let Err(e) = launch_background(&cfg, &st) {
@@ -724,7 +867,9 @@ fn options() -> Res<Settings> {
     } else if !flag("--history") && !home().join("Recovered.mp4").is_file() {
         s.source = Source::Clock;
     }
-    if flag("--clock") {
+    if flag("--lime") {
+        s.source = Source::Lime
+    } else if flag("--clock") {
         s.source = Source::Clock
     }
     if let Some(r) = arg("--rotation") {
@@ -752,6 +897,9 @@ fn stop_background() {
     }
 }
 fn command() -> Res<String> {
+    if flag("--inspect-offline") {
+        return offline::inspect();
+    }
     if flag("--stop-background") {
         stop_background();
         return Ok("stopped".into());
@@ -781,7 +929,11 @@ fn command() -> Res<String> {
     if flag("--probe") {
         return device::probe();
     }
-    let cfg = if flag("--background") && !flag("--input") && !flag("--clock") && !flag("--history")
+    let cfg = if flag("--background")
+        && !flag("--input")
+        && !flag("--lime")
+        && !flag("--clock")
+        && !flag("--history")
     {
         Settings::read()
     } else {
@@ -809,10 +961,14 @@ fn command() -> Res<String> {
             },
         );
     }
+    if let Some(out) = arg("--prepare-standby") {
+        media::store_standby(Path::new(&out))?;
+        return Ok("480×480 STANDBY".into());
+    }
     if let Some(out) = arg("--prepare") {
         let path = Path::new(&out);
-        let clip = if cfg.source == Source::Clock {
-            media::store_clock(path, cfg.rotation)?;
+        let clip = if cfg.source.is_clock() {
+            media::store_clock(path, cfg.rotation, cfg.source.lime())?;
             media::Clip::open(path)?
         } else {
             media::load(&cfg, false, Some(path), |_| Ok(()))?
@@ -831,19 +987,7 @@ fn command() -> Res<String> {
             p.slot = u64::MAX;
             p.frame(Duration::ZERO)?;
         }
-        let mut bytes = Vec::new();
-        let mut rgb = media::rotate(&media::decode(&p.jpeg)?, 360 - p.angle);
-        // Only the preview needs a mask. On the hardware the round panel
-        // itself clips the square JPEG at this same diameter.
-        for (i, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let dx = (i % 480) as f32 - 239.5;
-            let dy = (i / 480) as f32 - 239.5;
-            let coverage = (240.5 - dx.hypot(dy)).clamp(0., 1.);
-            for c in pixel {
-                *c = (*c as f32 * coverage).round() as u8;
-            }
-        }
-        media::encode(&rgb, 0, &mut bytes)?;
+        let bytes = p.masked_jpeg()?;
         std::fs::write(out, bytes).map_err(fail)?;
     }
     let seconds = arg("--seconds")
@@ -879,7 +1023,7 @@ fn panel() -> Res<()> {
         return Ok(());
     }
     let mut cfg = Settings::read();
-    if flag("--clock") || flag("--input") || flag("--history") {
+    if flag("--lime") || flag("--clock") || flag("--input") || flag("--history") {
         cfg = options()?
     }
     let st = shared(!flag("--tray"));
@@ -902,23 +1046,34 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     i18n::init(arg("--lang").as_deref());
     if let Some(result) = service::dispatch(&args, service_play) {
+        if let Err(e) = &result {
+            eprintln!("{e}");
+        }
         std::process::exit(if result.is_ok() { 0 } else { 1 })
     }
-    let cli = flag("--probe")
+    let cli = flag("--panel-command")
+        || flag("--probe")
+        || flag("--inspect-offline")
         || flag("--background")
         || flag("--stop-background")
         || flag("--status")
         || flag("--prepare")
+        || flag("--prepare-standby")
         || flag("--preview")
         || flag("--seconds")
         || flag("--live");
-    let result = if cli {
+    let result = if flag("--panel-command") {
+        arg("--panel-command")
+            .ok_or_else(|| "Missing panel request".to_string())
+            .and_then(|p| panel::run(Path::new(&p)))
+    } else if cli {
         command()
     } else {
         panel().map(|_| String::new())
     };
     if let Some(path) = arg("--report") {
         let msg = match &result {
+            Ok(s) if flag("--panel-command") => s.clone(),
             Ok(s) => localize(s),
             Err(e) => format!("ERROR {}", localize(e)),
         };
@@ -944,6 +1099,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_clock_descriptor_roundtrip() {
+        for lime in [false, true] {
+            let path =
+                std::env::temp_dir().join(format!("lx800-test-{}-{lime}.lxv", std::process::id()));
+            media::store_clock(&path, 270, lime).unwrap();
+            let clip = media::Clip::open(&path).unwrap();
+            assert_eq!((clip.angle, clip.layer, clip.dial), (270, 15, lime as u32));
+            let mut p = Player::from_clip(Some(clip), 90).unwrap();
+            p.frame(Duration::ZERO).unwrap();
+            p.frame(Duration::from_millis(17)).unwrap();
+            assert_eq!(p.frames, 1);
+            p.frame(Duration::from_millis(34)).unwrap();
+            assert_eq!((p.angle, p.frames), (270, 2));
+            assert_eq!(p.preview().unwrap().len(), 480 * 480 * 4);
+            fs::remove_file(path).unwrap();
+        }
+    }
     #[test]
     fn service_and_preview_half_second_cadence() {
         // Use a synthetic clip on clean builds, and the actual exported LXV
@@ -991,9 +1164,18 @@ mod tests {
         assert_eq!(timing.count, 0);
     }
     #[test]
+    fn clock_deadlines_reach_distinct_slots() {
+        let mut elapsed = Duration::ZERO;
+        for slot in 1..=u128::from(clock::HZ) {
+            elapsed = next_tick(elapsed, 0, clock::HZ).0;
+            assert_eq!(elapsed.as_nanos() * clock::HZ as u128 / 1_000_000_000, slot);
+        }
+        assert_eq!(elapsed, Duration::from_secs(1));
+    }
+    #[test]
     fn timing() {
         let (d, n) = next_tick(Duration::from_millis(212), 2, 30);
-        assert_eq!(d, Duration::from_nanos(233333333));
+        assert_eq!(d, Duration::from_nanos(233333334));
         assert_eq!(n, 8);
     }
     #[test]

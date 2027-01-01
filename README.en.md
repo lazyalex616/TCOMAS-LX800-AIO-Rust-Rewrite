@@ -4,6 +4,16 @@
 
 An independent Rust rewrite of the Windows display controller for the 480 × 480 round LX800. Play an animation with CPU, GPU, RAM and VRAM usage plus GPU temperature along the lower arc. Live readings update every 500 ms. An optional Windows service keeps playing after you close the panel.
 
+## LumaArc Desktop 1.3.0 (this branch)
+
+Select Graphite or Lime, then enter **1–30 Hz** on the home screen. The panel saves an integer after 280 ms of inactivity. The 1.3.0 service picks it up automatically. Without the service, the rate applies to the preview. To upgrade an older engine, use **Service → Save and start service** once. The clock runs at 30 fps independently of sensor sampling. Videos have a separate frame rate and a first-frame preview.
+
+Settings follow the system language, appearance and accent by default. Choose Simplified Chinese or English, light or dark mode and a custom accent. Other languages fall back to English. The Windows service continues playback when the panel closes. The macOS and Linux code covers preview, metrics and preferences. Those platforms remain untested.
+
+On Windows, install Rust MSVC, WebView2, PowerShell 7, Node.js 24 and FFmpeg. In [desktop](desktop), run `npm ci`, `pwsh -File prepare.ps1` and `npm run tauri dev`. Run `npm test` with Edge and simulated device data. See [signed builds](desktop/README.md). The downloads, screenshots and measurements below describe the previous app.
+
+![LumaArc Desktop with simulated metrics](docs/desktop-zh.png)
+
 ![LumaArc in English showing Polar Night and five live readings](docs/LumaArc-en.png)
 
 ## Getting started

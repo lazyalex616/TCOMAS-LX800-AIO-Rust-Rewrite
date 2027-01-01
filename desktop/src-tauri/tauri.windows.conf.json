@@ -1,0 +1,7 @@
+{
+  "build": { "beforeBuildCommand": "pwsh -NoProfile -File prepare.ps1 && npm run build" },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": ["engine/"]
+  }
+}

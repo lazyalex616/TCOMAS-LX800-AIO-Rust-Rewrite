@@ -4,6 +4,16 @@
 
 用 Rust 重写的非官方 Windows 屏幕控制器。给 LX800 的 480 × 480 圆屏播放动画，在下沿排入 CPU、GPU、内存、显存占用和 GPU 温度。每 0.5 秒采集一次。关闭控制面板后，Windows 服务可以单独播放。
 
+## LumaArc Desktop 1.3.0（本分支）
+
+选择石墨或青柠时钟，在首页输入 **1–30 Hz** 的整数。停止输入约 280 毫秒后自动保存。已安装 1.3.0 服务时会直接同步，未安装时只调整预览。从旧版升级，在「服务」里用「保存并启动服务」更新一次播放引擎。时钟画面保持 30 fps，视频帧率单独设置。视频预览显示首帧。
+
+「设置」可切换简体中文和英文，默认跟随系统，其他语言回退到英文。明暗模式和强调色可跟随系统或手动指定。关闭面板后由 Windows 服务独立播放。macOS 和 Linux 仅提供预览、系统指标及偏好设置，尚未实机验证。
+
+在 Windows 安装 Rust MSVC、WebView2、PowerShell 7、Node.js 24 和 FFmpeg 后，进入 [desktop](desktop)，运行 `npm ci`、`pwsh -File prepare.ps1`、`npm run tauri dev`。`npm test` 使用 Edge 和模拟设备数据。构建及发布见 [更新说明](desktop/README.md)。下面的下载、界面和测试数据对应旧版。
+
+![LumaArc Desktop 首页，模拟监控数据](docs/desktop-zh.png)
+
 ![弧光中文控制面板，极夜山岚和五项实时读数](docs/LumaArc-zh.png)
 
 ## 三步开始播放

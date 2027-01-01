@@ -466,6 +466,30 @@ impl Device {
         })
     }
 
+    pub(crate) fn control_write(&self, p: &[u8; CONTROL]) -> Result<(), String> {
+        let c = self.connection.as_ref().ok_or("LX800 disconnected")?;
+        c.transfer(&c.ctrl, Transfer::Out(p), 1500)
+            .map_err(|e| format!("TX {:02X}: {e}", p[1]))
+    }
+    pub(crate) fn control_read(&self, code: u8) -> Result<[u8; CONTROL], String> {
+        let c = self.connection.as_ref().ok_or("LX800 disconnected")?;
+        let mut buf = [0u8; CONTROL];
+        c.transfer(&c.ctrl, Transfer::In(&mut buf), 3000)
+            .map_err(|e| format!("RX {code:02X}: {e}"))?;
+        if buf[0] != 0 || buf[1] != code || buf[4] != 0x80 {
+            return Err(format!("LX800 {code:02X} / {:02X?}", &buf[..17]));
+        }
+        Ok(buf)
+    }
+
+    pub fn brightness(&self, level: u8) -> Result<(), String> {
+        let conn = self.connection.as_ref().ok_or("LX800 disconnected")?;
+        let mut report = [0; CONTROL];
+        report[..6].copy_from_slice(&[0, 0x12, 1, 0, 0x80, level.min(100)]);
+        conn.transfer(&conn.ctrl, Transfer::Out(&report), 300)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn send(&mut self, jpeg: &[u8]) -> Result<(), String> {
         if !is_screen_jpeg(jpeg) {
             return Err(if crate::i18n::is_en() {

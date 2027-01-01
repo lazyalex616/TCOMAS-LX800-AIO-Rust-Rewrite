@@ -151,7 +151,7 @@ pub fn is_still(p: &Path) -> bool {
 }
 pub fn default_overlay(source: &Source) -> u32 {
     match source {
-        Source::Clock => 0,
+        Source::Clock | Source::Lime => 0,
         Source::File(p) if crate::dials::identify(p).is_some() => 0,
         _ if overlay_index(source).is_some() => 3,
         _ => 1,
@@ -159,7 +159,9 @@ pub fn default_overlay(source: &Source) -> u32 {
 }
 pub fn input_path(source: &Source) -> Res<PathBuf> {
     match source {
-        Source::Clock => Err(tr("时钟没有文件路径", "The clock has no source file.").into()),
+        Source::Clock | Source::Lime => {
+            Err(tr("时钟没有文件路径", "The clock has no source file.").into())
+        }
         Source::File(p) => Ok(p.clone()),
         Source::History => {
             let p = home().join("Recovered.mp4");
@@ -283,14 +285,23 @@ fn write_export(path: &Path, write: impl FnOnce(&mut File) -> Res<()>) -> Res<()
     fs::hard_link(&cleanup.0, path).map_err(media_error)
 }
 
-pub fn store_clock(path: &Path, angle: u32) -> Res<()> {
+pub fn store_standby(path: &Path) -> Res<()> {
+    check_output(path)?;
+    let mut frame = Vec::new();
+    encode(&crate::clock::standby()?, 0, &mut frame)?;
+    write_export(path, |f| {
+        header(f, 1, 0, 1)?;
+        put(f, &frame)
+    })
+}
+pub fn store_clock(path: &Path, angle: u32, lime: bool) -> Res<()> {
     check_output(path)?;
     // A clock descriptor is a single-frame clip with the clock layer. The
-    // service ignores the thumbnail and renders fresh local time every second.
+    // service ignores the thumbnail and renders live time. The dial byte selects the style.
     let mut jpg = Vec::new();
-    encode(&crate::clock::Clock::new().render()?, 0, &mut jpg)?;
+    encode(&crate::clock::Clock::new(lime).render(true)?, 0, &mut jpg)?;
     write_export(path, |f| {
-        header(f, 1, angle | (15 << 16), 1)?;
+        header(f, 1, angle | (15 << 16) | ((lime as u32) << 24), 1)?;
         put(f, &jpg)
     })
 }
@@ -302,7 +313,7 @@ impl Clip {
         f.read_exact(&mut magic).map_err(media_error)?;
         let (fps, flags, n) = (read32(&mut f)?, read32(&mut f)?, read32(&mut f)?);
         let (angle, layer, dial) = (flags & 65535, (flags >> 16) & 255, flags >> 24);
-        if layer > 16 || dial > 12 || (layer == 15 && (n != 1 || dial != 0)) {
+        if layer > 16 || dial > 12 || (layer == 15 && (n != 1 || dial > 1)) {
             return Err(tr("LXV 图层配置无效", "Invalid LXV layer settings.").into());
         }
         if magic != *MAGIC

@@ -20,6 +20,7 @@ enum Operation {
     Background,
     Stop,
     Install,
+    SyncService,
     ServiceStart,
     ServiceStop,
     Uninstall,
@@ -78,6 +79,7 @@ impl Request {
                 return Ok(json!({"image":image}));
             }
             Status => (),
+            SyncService => service::sync_service()?,
             Rate => service::set_monitor_rate(self.rate.ok_or("Missing rate")?)?,
             Light => {
                 let light = self.light.ok_or("Missing light")?;
@@ -135,7 +137,7 @@ fn snapshot() -> Value {
         .map(|s| localize(s))
         .collect();
     json!({
-        "service":state,"background":background::Signal::running(),
+        "engineVersion":env!("CARGO_PKG_VERSION"),"serviceVersion":service::installed_version().ok().flatten(),"service":state,"background":background::Signal::running(),
         "rate":service::monitor_rate().unwrap_or(clock::HZ as u32),
         "light":service::Light::load().unwrap_or_default(),
         "offline":service::offline_options().unwrap_or_default(),

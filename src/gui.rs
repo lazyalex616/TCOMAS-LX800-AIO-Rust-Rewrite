@@ -63,10 +63,10 @@ const CHOOSE: i32 = 104;
 const WATER: i32 = 105;
 const APPLY: i32 = 111;
 const UPLOAD: i32 = 112;
-const OFF_LEVEL: [u8; 5] = [0, 15, 30, 60, 100];
+const OFF_LEVEL: [u8; 5] = LEVELS;
 const DIM_OFF: i32 = 97;
 const DIM_SHUT: i32 = 98;
-const LEVELS: [u8; 5] = [0, 25, 50, 75, 100];
+const LEVELS: [u8; 5] = [25, 40, 50, 75, 100];
 const INSTALL: i32 = 70;
 const RUN: i32 = 71;
 const HALT: i32 = 72;
@@ -243,7 +243,7 @@ fn controls(large: bool, mut f: impl FnMut(i32, &str, i32, i32, i32, i32)) {
     );
     row(
         90,
-        &["0%", "25%", "50%", "75%", "100%"],
+        &["25%", "40%", "50%", "75%", "100%"],
         RIGHT,
         202,
         6,
@@ -271,7 +271,7 @@ fn controls(large: bool, mut f: impl FnMut(i32, &str, i32, i32, i32, i32)) {
     );
     row(
         106,
-        &["0%", "15%", "30%", "60%", "100%"],
+        &["25%", "40%", "50%", "75%", "100%"],
         RIGHT,
         373,
         5,
@@ -1010,7 +1010,7 @@ impl Panel {
                 let mut next = self.light.get();
                 match id {
                     90..=94 => next.level = LEVELS[(id - 90) as usize],
-                    95 => next.level = next.level.saturating_sub(5),
+                    95 => next.level = next.level.saturating_sub(5).max(crate::service::MIN_LIGHT),
                     96 => next.level = (next.level + 5).min(100),
                     DIM_OFF => next.off = !next.off,
                     DIM_SHUT => next.shutdown = !next.shutdown,
@@ -1966,8 +1966,8 @@ impl Panel {
             c.heading(RIGHT, 348, "\u{e706}", tr("待机亮度", "Standby level"));
             let note = match self.offline.get().mode {
                 0 if self.light.get().shutdown => tr(
-                    "关机降亮度已开启，关机时背光会熄灭。可在亮度页关闭该联动。",
-                    "Shutdown dimming turns off the backlight. Change it under Light.",
+                    "关机降亮度已开启，关机时背光降至 25%。可在亮度页关闭该联动。",
+                    "Shutdown dimming sets the backlight to 25%. Change it under Light.",
                 ),
                 0 => tr(
                     "写入后替换待机图。无实时推送时显示，需要冷头供电。",
@@ -2002,7 +2002,7 @@ impl Panel {
             );
             c.fill(s.rect(RIGHT, 309, COL, 1), RULE);
             c.heading(RIGHT, 333, "\u{e945}", tr("自动调节", "Automatic dimming"));
-            c.label(s.rect(RIGHT,495,COL,112),tr("服务运行时，息屏或关机可将背光降到 0%。亮屏或开机后恢复上方设置。","The service dims to 0% on display off or shutdown and restores your level on wake or startup."),14,false,MUTED,DT_WORDBREAK);
+            c.label(s.rect(RIGHT,495,COL,112),tr("服务运行时，息屏或关机可将背光降到 25%。亮屏或开机后恢复上方设置。","The service dims to 25% on display off or shutdown and restores your level on wake or startup."),14,false,MUTED,DT_WORDBREAK);
         } else {
             self.display_info(&c);
         }

@@ -1,12 +1,16 @@
 # 弧光 LumaArc · TCOMAS LX800 水冷圆屏
 
-**简体中文** · [English](README.en.md)　 |　[Windows x64](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/LumaArc-1.2.0-windows-x64.zip) · [原厂素材包](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/TCOMAS-LX800-Stock-Media.zip) · [版本与校验值](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/latest)
+**简体中文** · [English](README.en.md)　 |　[Windows x64](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.3.1/LumaArc.Desktop_1.3.1_x64-setup.exe) · [原厂素材包](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/TCOMAS-LX800-Stock-Media.zip) · [版本与校验值](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/latest)
 
 用 Rust 重写的非官方 Windows 屏幕控制器。给 LX800 的 480 × 480 圆屏播放动画，在下沿排入 CPU、GPU、内存、显存占用和 GPU 温度。每 0.5 秒采集一次。关闭控制面板后，Windows 服务可以单独播放。
 
-## LumaArc Desktop 1.3.0（本分支）
+## LumaArc Desktop 1.3.1
 
-选择石墨或青柠时钟，在首页输入 **1–30 Hz** 的整数。停止输入约 280 毫秒后自动保存。已安装 1.3.0 服务时会直接同步，未安装时只调整预览。从旧版升级，在「服务」里用「保存并启动服务」更新一次播放引擎。时钟画面保持 30 fps，视频帧率单独设置。视频预览显示首帧。
+安装 Windows x64 版，或在 1.3.0 的「设置」中检查更新并选择「安装并重启」。安装器会同步升级已有的 Windows 服务，保留素材、方向和启停状态。Windows 可能要求管理员确认。若服务启动或屏幕握手失败，安装器会尝试恢复旧服务。面板会提示版本差异，可在「服务」里重试「同步服务版本」。
+
+运行和待机亮度范围为 **25%–100%**。启用息屏或关机联动后，背光降到 25%。「脱机 → 熄屏」仍可主动关闭背光。
+
+选择石墨或青柠时钟，在首页输入 **1–30 Hz** 的整数。停止输入约 280 毫秒后自动保存。已安装服务时会直接同步，未安装时只调整预览。时钟画面保持 30 fps，视频帧率单独设置。视频预览显示首帧。
 
 「设置」可切换简体中文和英文，默认跟随系统，其他语言回退到英文。明暗模式和强调色可跟随系统或手动指定。关闭面板后由 Windows 服务独立播放。macOS 和 Linux 仅提供预览、系统指标及偏好设置，尚未实机验证。
 
@@ -16,7 +20,7 @@
 
 ![弧光中文控制面板，极夜山岚和五项实时读数](docs/LumaArc-zh.png)
 
-## 三步开始播放
+## 旧版便携面板 1.2.0 使用说明
 
 1. 解压 Windows x64 压缩包到可写目录，双击 **LumaArc.exe**。原生时钟直接可用。视频、GIF、图片和内置的三段动画需要 [FFmpeg](https://ffmpeg.org/download.html) 可执行文件在 PATH 中。转换好的 LXV 可直接播放。
 2. 退出其他向同一块屏幕推送的程序。拖入视频或选一段动画，点「底栏」，从 20 fps、顺时针 90° 开始调整。顶部的 **EN** 按钮可以切换语言。

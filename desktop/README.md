@@ -13,8 +13,8 @@ Set TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD in the sign
 ```powershell
 npm ci
 npx tauri build --bundles nsis
-$installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*_1.3.0_x64-setup.exe
-node release.mjs "LumaArc Desktop 1.3.0" "windows-x86_64=$($installer.FullName)"
+$installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*_1.3.1_x64-setup.exe
+node release.mjs "LumaArc Desktop 1.3.1" "windows-x86_64=$($installer.FullName)"
 ```
 
-The manifest generator verifies each adjacent .sig and embeds it in dist/latest.json. It accepts additional platform=path arguments. Replace spaces in the installer name with periods to match the generated URL. Attach that file and latest.json to the matching GitHub release tag (v1.3.0 for this build). The updater checks on startup and every six hours while the panel is open. Manual checks and installation are under Settings.
+The manifest generator verifies each adjacent .sig and embeds it in dist/latest.json. It accepts additional platform=path arguments. Replace spaces in the installer name with periods to match the generated URL. Attach that file and latest.json to the matching GitHub release tag (v1.3.1 for this build). The updater checks on startup and every six hours while the panel is open. Manual checks and installation are under Settings.

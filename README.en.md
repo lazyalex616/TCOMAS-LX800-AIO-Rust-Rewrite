@@ -1,12 +1,16 @@
 # LumaArc · TCOMAS LX800 AIO Display
 
-[简体中文](README.md) · **English**　 |　[Windows x64](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/LumaArc-1.2.0-windows-x64.zip) · [Stock media](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/TCOMAS-LX800-Stock-Media.zip) · [Releases and checksums](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/latest)
+[简体中文](README.md) · **English**　 |　[Windows x64](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.3.1/LumaArc.Desktop_1.3.1_x64-setup.exe) · [Stock media](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/download/v1.2.0/TCOMAS-LX800-Stock-Media.zip) · [Releases and checksums](https://github.com/lazyalex616/TCOMAS-LX800-AIO-Rust-Rewrite/releases/latest)
 
 An independent Rust rewrite of the Windows display controller for the 480 × 480 round LX800. Play an animation with CPU, GPU, RAM and VRAM usage plus GPU temperature along the lower arc. Live readings update every 500 ms. An optional Windows service keeps playing after you close the panel.
 
-## LumaArc Desktop 1.3.0 (this branch)
+## LumaArc Desktop 1.3.1
 
-Select Graphite or Lime, then enter **1–30 Hz** on the home screen. The panel saves an integer after 280 ms of inactivity. The 1.3.0 service picks it up automatically. Without the service, the rate applies to the preview. To upgrade an older engine, use **Service → Save and start service** once. The clock runs at 30 fps independently of sensor sampling. Videos have a separate frame rate and a first-frame preview.
+Install the Windows x64 package or choose **Settings → Check for updates → Install and restart** in 1.3.0. The installer upgrades an existing Windows service while preserving media, rotation and run state. Windows may request elevation. If startup or the display handshake fails, the installer attempts to restore the previous service. The panel flags mismatched versions and offers **Service → Sync service version** to retry.
+
+Live and standby brightness range from **25% to 100%**. Screen-off and shutdown dimming use 25%. **Offline → Off** still turns off the backlight.
+
+Select Graphite or Lime, then enter **1–30 Hz** on the home screen. The panel saves an integer after 280 ms of inactivity. The service picks it up automatically. Without the service, the rate applies to the preview. The clock runs at 30 fps independently of sensor sampling. Videos have a separate frame rate and a first-frame preview.
 
 Settings follow the system language, appearance and accent by default. Choose Simplified Chinese or English, light or dark mode and a custom accent. Other languages fall back to English. The Windows service continues playback when the panel closes. The macOS and Linux code covers preview, metrics and preferences. Those platforms remain untested.
 
@@ -16,7 +20,7 @@ On Windows, install Rust MSVC, WebView2, PowerShell 7, Node.js 24 and FFmpeg. In
 
 ![LumaArc in English showing Polar Night and five live readings](docs/LumaArc-en.png)
 
-## Getting started
+## Legacy portable panel (1.2.0)
 
 1. Extract the x64 ZIP to a writable folder and open **LumaArc.exe**. The native clock works immediately. For video, GIFs, images and the three included animations, install [FFmpeg](https://ffmpeg.org/download.html) and put its executable on PATH. Prepared LXV files play directly.
 2. Exit other applications sending frames to the same device. Drop a video on the window or pick an animation, then select **Bottom**. Try 20 fps and 90° clockwise rotation first. Use the language button at the top to switch between English and Simplified Chinese.

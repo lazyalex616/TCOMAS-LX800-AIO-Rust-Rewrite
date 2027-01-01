@@ -35,13 +35,15 @@ test("immediate rate entry, input validation, focus and layout", async ({
             if (r.action === "rate") rates.push(r.rate);
             return {
               service: "running",
+              engineVersion: "1.3.1",
+              serviceVersion: r.action === "status" ? null : "1.3.1",
               rate: r.rate || 30,
               source: "clock",
               fps: 30,
               overlay: 0,
               rotation: 90,
               light: { level: 90, off: true, shutdown: false },
-              offline: { level: 15, mode: 0, temp: false },
+              offline: { level: 25, mode: 0, temp: false },
               diagnostics: [],
             };
           }
@@ -51,7 +53,13 @@ test("immediate rate entry, input validation, focus and layout", async ({
     });
   }, thumbs);
   await page.goto("/");
+  await page.getByText("服务待更新").click();
+  await page.getByText("同步服务版本").click();
   await expect(page.getByText("服务运行中")).toBeVisible();
+  await page.locator("nav button").first().click();
+  await expect(page.getByRole("slider")).toHaveAttribute("min", "25");
+  await page.getByRole("slider").press("Home");
+  await expect(page.getByRole("slider")).toHaveValue("25");
   const input = page.getByRole("spinbutton");
   for (const n of ["0", "31", "2.5", ""]) {
     await input.fill(n);
@@ -106,6 +114,8 @@ test("immediate rate entry, input validation, focus and layout", async ({
   ).toBeTruthy();
   for (const i of [1, 2, 3]) {
     await page.locator("nav button").nth(i).click();
+    if (i === 2)
+      await expect(page.getByRole("slider")).toHaveAttribute("min", "25");
     await page.screenshot({ path: "test-results/tab" + i + ".png" });
     expect(
       await page.evaluate(

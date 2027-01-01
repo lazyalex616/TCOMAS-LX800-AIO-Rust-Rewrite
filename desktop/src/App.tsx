@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState, useRef, type ReactNode } from "react";
-import { motion } from "motion/react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   Activity,
   ArchiveRestore,
@@ -8,20 +8,19 @@ import {
   Check,
   ChevronDown,
   CircleDashed,
-  Clock3,
+  ChevronRight,
+  LayoutGrid,
   FileVideo,
   Image as Picture,
   Layers,
   LoaderCircle,
-  Monitor,
+  Aperture,
   Moon,
   Plus,
   Power,
-  RotateCw,
   Search,
   Settings2,
   SlidersHorizontal,
-  Sun,
   Trash2,
   X,
 } from "lucide-react";
@@ -42,7 +41,6 @@ import {
   type Asset,
   type Light,
 } from "./bridge";
-import icon from "../src-tauri/icons/128x128.png";
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -85,6 +83,9 @@ function Range({
       </Field>
       <input
         type="range"
+        style={{
+          background: `linear-gradient(to right,var(--accent) ${v}%,var(--track) ${v}%)`,
+        }}
         min={0}
         max={100}
         aria-label={label}
@@ -311,6 +312,7 @@ export default function App() {
           : [{ source: path, name: leaf(path), thumb: null, group: 4 }, ...a],
       );
       choose(path);
+      showGrid(false);
       setGroup(0);
       search("");
     } catch (e) {
@@ -330,14 +332,47 @@ export default function App() {
       (!group || group === a.group) &&
       name(a).toLowerCase().includes(filter.trim().toLowerCase()),
   );
+  const reduceMotion = useReducedMotion();
   const running = active || state.background;
+  const [grid, showGrid] = useState(false);
+  const rail = useRef<HTMLDivElement>(null);
+  const browse = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!grid) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") showGrid(false);
+    };
+    document.addEventListener("keydown", close);
+    const button = browse.current;
+    return () => {
+      document.removeEventListener("keydown", close);
+      button?.focus({ preventScroll: true });
+    };
+  }, [grid]);
+  useEffect(() => {
+    rail.current?.parentElement?.scrollTo(0, 0);
+  }, [group, filter]);
+  useEffect(() => {
+    rail.current
+      ?.querySelector("[aria-pressed=true]")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [grid, source, assets]);
   const side = (
-    <aside>
+    <aside className="expanded">
       <div className="library">
         <h2>
           <Layers />
           {t("素材库", "Library")}
         </h2>
+        <button
+          autoFocus
+          className="expand"
+          onClick={() => showGrid(!grid)}
+          aria-expanded={grid}
+          aria-label={t("收起素材库", "Close library")}
+        >
+          <X />
+        </button>
         <Button
           size="icon"
           variant="ghost"
@@ -378,7 +413,7 @@ export default function App() {
             ),
         )}
       </div>
-      <div className="tiles">
+      <div ref={rail} className="tiles">
         {items.map((a) => (
           <button
             key={a.source}
@@ -387,14 +422,17 @@ export default function App() {
               offline &&
               (off.mode === 2 || (off.mode === 1 && isClock(a.source)))
             }
-            onClick={() => choose(a.source)}
-            aria-pressed={a.source === source && !offline}
+            onClick={() => {
+              choose(a.source);
+              showGrid(false);
+            }}
+            aria-pressed={a.source === source && (!offline || !isClock(source))}
           >
             <div className="thumb">
               {a.thumb ? (
                 <img loading="lazy" src={a.thumb} alt="" />
               ) : isClock(a.source) ? (
-                <Clock3 />
+                <Dial lime={a.source === "lime"} lang={lang} rate={0} />
               ) : (
                 <FileVideo />
               )}
@@ -407,18 +445,21 @@ export default function App() {
     </aside>
   );
   return (
-    <div className="shell">
+    <div className="shell" data-page={tab}>
       <header>
         <div className="brand">
-          <img alt="" src={icon} />
-          LumaArc
+          <Aperture aria-hidden />
+          LumaArc <small>LX800</small>
         </div>
         <nav>
           {tabs.map(([id, Icon, title]) => (
             <button
               key={id}
               aria-current={tab === id ? "page" : undefined}
-              onClick={() => setTab(id)}
+              onClick={() => {
+                setTab(id);
+                showGrid(false);
+              }}
             >
               {tab === id && (
                 <motion.i layoutId="tab" transition={{ duration: 0.17 }} />
@@ -447,22 +488,27 @@ export default function App() {
         </main>
       ) : (
         <main className="workspace">
-          {side}
-          <section className="stage">
-            <div className="device">
-              <Monitor />
-              TCOMAS LX800 <span>480 × 480</span>
-            </div>
-            <div className="face">
-              {clock ? (
-                <Dial lime={source === "lime"} lang={lang} rate={state.rate} />
-              ) : img || selected?.thumb ? (
-                <img src={img || selected?.thumb || ""} alt={label} />
-              ) : offline && off.mode === 2 ? null : (
-                <Picture size={38} />
-              )}
+          <section className="stage" inert={grid}>
+            <div className="chassis">
+              <div className="socket" />
+              <div className="bezel">
+                <div className="face">
+                  {clock ? (
+                    <Dial
+                      lime={source === "lime"}
+                      lang={lang}
+                      rate={state.rate}
+                    />
+                  ) : img || selected?.thumb ? (
+                    <img src={img || selected?.thumb || ""} alt={label} />
+                  ) : offline && off.mode === 2 ? null : (
+                    <Picture size={38} />
+                  )}
+                </div>
+              </div>
             </div>
             <div className="caption">
+              <small>TCOMAS &nbsp; / &nbsp; LX800</small>
               <h1>{label}</h1>
               <span>
                 {clock ? (
@@ -476,115 +522,124 @@ export default function App() {
                   t("首帧预览", "First frame")
                 )}
               </span>
+              <div className="spec">480 × 480 px</div>
+              <button
+                ref={browse}
+                className="browse"
+                onClick={() => showGrid(true)}
+                aria-label={t(
+                  "切换表盘，展开素材库",
+                  "Browse faces, expand library",
+                )}
+              >
+                <LayoutGrid />
+                {t("切换表盘", "Browse faces")}
+                <ChevronRight />
+              </button>
             </div>
           </section>
+          {grid && side}
           <motion.section
             key={tab}
             className="inspector"
-            initial={{ opacity: 0, y: 4 }}
+            inert={grid}
+            initial={reduceMotion ? false : { opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.15 }}
           >
             {tab === "display" && (
               <>
-                <h2>
-                  <SlidersHorizontal />
-                  {t("画面设置", "Display")}
-                </h2>
-                {clock ? (
-                  <div className="monitor">
-                    <label htmlFor="rate">
-                      CPU / RAM {t("刷新率", "refresh rate")}
-                    </label>
-                    <div className="number">
-                      <input
-                        id="rate"
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={30}
-                        step={1}
-                        value={draft}
-                        onChange={(e) => rate(e.target.value)}
-                        onBlur={() => {
-                          if (timer.current) rate(draft, 0);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.currentTarget.blur();
-                        }}
-                        onFocus={(e) => e.target.select()}
-                        aria-invalid={!valid}
-                        aria-describedby="limits"
-                      />
-                      <span>Hz</span>
+                <div className="timing">
+                  {clock ? (
+                    <div className="monitor">
+                      <label htmlFor="rate">
+                        CPU / RAM {t("刷新率", "refresh rate")}
+                      </label>
+                      <div className="number">
+                        <input
+                          id="rate"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={30}
+                          step={1}
+                          value={draft}
+                          onChange={(e) => rate(e.target.value)}
+                          onBlur={() => {
+                            if (timer.current) rate(draft, 0);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                          onFocus={(e) => e.target.select()}
+                          aria-invalid={!valid}
+                          aria-describedby="limits"
+                        />
+                        <span>Hz</span>
+                      </div>
+                      <p id="limits" className={valid ? "" : "problem"}>
+                        {valid
+                          ? installed
+                            ? t("1–30 Hz · 自动保存", "1–30 Hz · Auto-save")
+                            : t("1–30 Hz · 仅预览", "1–30 Hz · Preview only")
+                          : t(
+                              "请输入 1 到 30 的整数",
+                              "Enter an integer from 1 to 30",
+                            )}
+                      </p>
                     </div>
-                    <p id="limits" className={valid ? "" : "problem"}>
-                      {valid
-                        ? installed
-                          ? t("1–30 Hz · 自动保存", "1–30 Hz · Auto-save")
-                          : t("1–30 Hz · 仅预览", "1–30 Hz · Preview only")
-                        : t(
-                            "请输入 1 到 30 的整数",
-                            "Enter an integer from 1 to 30",
-                          )}
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    <Field label={t("视频帧率", "Video FPS")}>
-                      <select
-                        value={cfg.fps}
-                        onChange={(e) =>
-                          config({ ...cfg, fps: +e.target.value })
-                        }
+                  ) : (
+                    <>
+                      <Field label={t("视频帧率", "Video FPS")}>
+                        <select
+                          value={cfg.fps}
+                          onChange={(e) =>
+                            config({ ...cfg, fps: +e.target.value })
+                          }
+                        >
+                          {[5, 10, 15, 20, 25, 30].map((n) => (
+                            <option key={n}>{n}</option>
+                          ))}
+                        </select>
+                      </Field>
+                      <Field label={t("数据叠加", "Overlay")}>
+                        <select
+                          value={cfg.overlay}
+                          onChange={(e) =>
+                            config({ ...cfg, overlay: +e.target.value })
+                          }
+                        >
+                          {[
+                            t("无", "Off"),
+                            t("底栏", "Bottom"),
+                            t("顶栏", "Top"),
+                            t("原厂仪表", "Gauges"),
+                            t("更多指标", "More stats"),
+                          ].map((n, i) => (
+                            <option key={n} value={i}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    </>
+                  )}
+                </div>
+                <div className="rotation">
+                  <span>{t("旋转角度", "Rotation")}</span>
+                  <div className="groups">
+                    {[0, 90, 180, 270].map((rotation) => (
+                      <button
+                        key={rotation}
+                        aria-pressed={cfg.rotation === rotation}
+                        onClick={() => config({ ...cfg, rotation })}
                       >
-                        {[5, 10, 15, 20, 25, 30].map((n) => (
-                          <option key={n}>{n}</option>
-                        ))}
-                      </select>
-                    </Field>
-                    <Field label={t("数据叠加", "Overlay")}>
-                      <select
-                        value={cfg.overlay}
-                        onChange={(e) =>
-                          config({ ...cfg, overlay: +e.target.value })
-                        }
-                      >
-                        {[
-                          t("无", "Off"),
-                          t("底栏", "Bottom"),
-                          t("顶栏", "Top"),
-                          t("原厂仪表", "Gauges"),
-                          t("更多指标", "More stats"),
-                        ].map((n, i) => (
-                          <option key={n} value={i}>
-                            {n}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                  </>
-                )}
-                <Field label={t("旋转角度", "Rotation")}>
-                  <select
-                    aria-label={t("旋转角度", "Rotation")}
-                    value={cfg.rotation}
-                    onChange={(e) =>
-                      config({ ...cfg, rotation: +e.target.value })
-                    }
-                  >
-                    {[0, 90, 180, 270].map((n) => (
-                      <option key={n} value={n}>
-                        {n}°
-                      </option>
+                        {rotation}°
+                      </button>
                     ))}
-                  </select>
-                </Field>
-                <hr />
-                <h2>
-                  <Sun />
-                  {t("背光", "Backlight")}
-                </h2>
+                  </div>
+                </div>
+
                 <fieldset disabled={!installed || busy}>
                   <Range
                     label={t("亮度", "Brightness")}
@@ -617,7 +672,7 @@ export default function App() {
                   >
                     <ArrowUpRight />
                     {active
-                      ? t("应用画面到服务", "Apply face to service")
+                      ? t("应用到圆屏", "Apply to display")
                       : t("后台播放", "Play in background")}
                   </Button>
                   {state.background && (

@@ -79,6 +79,21 @@ test("immediate rate entry, input validation, focus and layout", async ({
       ),
     ).toBeTruthy();
   }
+  await page.getByRole("button", { name: "展开素材库" }).click();
+  await expect(page.locator("aside")).toHaveClass(/expanded/);
+  await page.screenshot({ path: "test-results/gallery.png" });
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".browse")).toBeFocused();
+  await page.locator(".browse").click();
+  await page.locator(".tiles button").nth(1).click();
+  await expect(page.locator("aside")).toHaveCount(0);
+  await page.getByRole("button", { name: "展开素材库" }).click();
+  await expect(page.locator(".tiles button").nth(1)).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.locator(".tiles button").nth(1).click();
+  await expect(input).toHaveValue("30");
   const tab = page.locator("nav button").nth(1);
   await tab.click();
   expect(await tab.evaluate((e) => e.matches(":focus-visible"))).toBeFalsy();
@@ -89,6 +104,15 @@ test("immediate rate entry, input validation, focus and layout", async ({
       .nth(2)
       .evaluate((e) => e.matches(":focus-visible")),
   ).toBeTruthy();
+  for (const i of [1, 2, 3]) {
+    await page.locator("nav button").nth(i).click();
+    await page.screenshot({ path: "test-results/tab" + i + ".png" });
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBeTruthy();
+  }
 });
 test("local preview remembers rate", async ({ page }) => {
   await page.goto("/");

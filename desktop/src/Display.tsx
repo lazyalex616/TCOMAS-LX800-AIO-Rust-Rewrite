@@ -8,7 +8,7 @@ function useReadings(rate: number) {
     let live = true,
       handle: number;
     async function poll() {
-      if (!live || document.hidden || !isTauri()) return;
+      if (!rate || !live || document.hidden || !isTauri()) return;
       const start = performance.now();
       try {
         const next = await invoke<Reading>("metrics");
@@ -90,6 +90,7 @@ export function Dial({
   const [now, set] = useState(() => new Date());
   const v = useReadings(rate);
   useEffect(() => {
+    if (!rate) return;
     let id: number;
     function tick() {
       set(new Date());
@@ -97,7 +98,7 @@ export function Dial({
     }
     tick();
     return () => clearTimeout(id);
-  }, []);
+  }, [rate]);
   const h = pad(now.getHours()),
     m = pad(now.getMinutes());
   const day = now
@@ -117,8 +118,8 @@ export function Dial({
         now.getDate() +
         "日"
       : day + " · " + md;
-  const cpu = v.cpu ?? "–",
-    ram = v.ram ?? "–";
+  const cpu = rate ? (v.cpu ?? "–") : 21,
+    ram = rate ? (v.ram ?? "–") : 50;
   return (
     <svg
       viewBox="0 0 480 480"

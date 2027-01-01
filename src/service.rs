@@ -72,6 +72,7 @@ static DIAG: OnceLock<OwnedHandle> = OnceLock::new();
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Install(Option<PathBuf>),
+    Upgrade,
     Offline(crate::offline::Options, Option<PathBuf>),
     Start,
     Stop,
@@ -155,13 +156,56 @@ impl Sc {
             Err(last())
         }
     }
+    fn version(&self) -> Res<Option<String>> {
+        let mut words = [0usize; 1024];
+        let mut needed = 0;
+        let p = words.as_mut_ptr().cast::<u8>();
+        unsafe {
+            if QueryServiceConfig2W(
+                self.0,
+                SERVICE_CONFIG_DESCRIPTION,
+                p,
+                size_of::<[usize; 1024]>() as u32,
+                &mut needed,
+            ) == 0
+            {
+                return Err(last());
+            }
+            let desc = os_string((*p.cast::<SERVICE_DESCRIPTIONW>()).lpDescription);
+            Ok(desc
+                .to_string_lossy()
+                .strip_prefix("LumaArc v")
+                .map(str::to_owned))
+        }
+    }
+    fn stamp(&self) -> Res<()> {
+        let mut text = wide(format!("LumaArc v{}", env!("CARGO_PKG_VERSION")));
+        let desc = SERVICE_DESCRIPTIONW {
+            lpDescription: text.as_mut_ptr(),
+        };
+        if unsafe {
+            ChangeServiceConfig2W(
+                self.0,
+                SERVICE_CONFIG_DESCRIPTION,
+                (&desc as *const SERVICE_DESCRIPTIONW).cast(),
+            )
+        } == 0
+        {
+            return Err(last());
+        }
+        Ok(())
+    }
     fn register(&self, dir: &Path) -> Res<Self> {
         let h = unsafe {
             CreateServiceW(
                 self.0,
                 NAME,
                 w!("LumaArc · TCOMAS LX800 Display"),
-                SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
+                SERVICE_START
+                    | SERVICE_STOP
+                    | SERVICE_QUERY_STATUS
+                    | SERVICE_CHANGE_CONFIG
+                    | DELETE,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
@@ -317,6 +361,7 @@ pub fn status() -> Res<Status> {
 
 // No user-writable control channel. The small diagnostic ring is read-only for
 // interactive users and goes away with the service process.
+pub const MIN_LIGHT: u8 = 25;
 const LIGHT_FILE: &str = "brightness.dat";
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Light {
@@ -337,20 +382,25 @@ static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 impl Light {
     fn bytes(self) -> [u8; 4] {
-        [self.level.min(100), self.off as u8, self.shutdown as u8, 1]
+        [
+            self.level.clamp(MIN_LIGHT, 100),
+            self.off as u8,
+            self.shutdown as u8,
+            1,
+        ]
     }
     fn decode(b: [u8; 4]) -> Option<Self> {
         (b[0] <= 100 && b[1] <= 1 && b[2] <= 1 && b[3] == 1).then_some(Self {
-            level: b[0],
+            level: b[0].max(MIN_LIGHT),
             off: b[1] != 0,
             shutdown: b[2] != 0,
         })
     }
     fn effective(self, off: bool, shutdown: bool) -> u8 {
         if (off && self.off) || (shutdown && self.shutdown) {
-            0
+            MIN_LIGHT
         } else {
-            self.level
+            self.level.max(MIN_LIGHT)
         }
     }
     pub fn target(self) -> u8 {
@@ -427,7 +477,7 @@ pub fn offline_options() -> Option<crate::offline::Options> {
 }
 pub fn exit_brightness(light: Option<Light>) -> Option<u8> {
     if shutting_down() && light.is_some_and(|v| v.shutdown) {
-        return Some(0);
+        return Some(MIN_LIGHT);
     }
     offline_options()
         .map(|v| if v.mode == 2 { 0 } else { v.level })
@@ -705,6 +755,9 @@ fn stage(dir: &Path, source: Option<&Path>) -> Res<()> {
 }
 
 fn swap(dir: &Path, go: impl FnOnce() -> Res<()>) -> Res<()> {
+    replace_files(dir, false, go)
+}
+fn replace_files(dir: &Path, engine_only: bool, go: impl FnOnce() -> Res<()>) -> Res<()> {
     let mut moved = Vec::new();
     let mut placed = Vec::new();
     let result = (|| {
@@ -713,6 +766,9 @@ fn swap(dir: &Path, go: impl FnOnce() -> Res<()>) -> Res<()> {
             (MEDIA, "next.lxv", "prior.lxv"),
             (LOCALE, "next.lang", "prior.lang"),
         ] {
+            if engine_only && name != EXE {
+                continue;
+            }
             let (live, temp, backup) = (dir.join(name), dir.join(next), dir.join(old));
             if backup.try_exists().map_err(err)? {
                 return Err(tr(
@@ -789,7 +845,7 @@ fn install(scm: &Sc, existing: Option<&Sc>, dir: &Path, source: Option<&Path>) -
             } else {
                 created.insert(scm.register(dir)?)
             };
-            if let Err(e) = s.start() {
+            if let Err(e) = s.start().and_then(|_| s.stamp()) {
                 let _ = s.stop();
                 if existing.is_none() {
                     s.remove()?;
@@ -824,6 +880,102 @@ fn install(scm: &Sc, existing: Option<&Sc>, dir: &Path, source: Option<&Path>) -
     }
     result
 }
+pub fn installed_version() -> Res<Option<String>> {
+    match Sc::manager(false)?.find(SERVICE_QUERY_CONFIG)? {
+        Some(s) => {
+            s.check_owner(&root()?)?;
+            s.version()
+        }
+        None => Ok(None),
+    }
+}
+pub fn sync_service() -> Res<()> {
+    if status()? == Status::Missing
+        || installed_version()?.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+    {
+        return Ok(());
+    }
+    elevate(Action::Upgrade)?;
+    if installed_version()?.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        return Err("Service version mismatch".into());
+    }
+    Ok(())
+}
+fn migrate_levels(path: &Path) -> Res<()> {
+    use std::os::windows::fs::FileExt;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(err)?;
+    for offset in [0, 6] {
+        let mut level = [0u8];
+        if f.seek_read(&mut level, offset).map_err(err)? == 1
+            && level[0] < MIN_LIGHT
+            && f.seek_write(&[MIN_LIGHT], offset).map_err(err)? != 1
+        {
+            return Err("LCD migration failed".into());
+        }
+    }
+    f.sync_all().map_err(err)
+}
+fn await_playback(s: &Sc) -> Res<()> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        if s.info()?.dwCurrentState != SERVICE_RUNNING {
+            break;
+        }
+        if diagnostics().is_ok_and(|lines| lines.iter().any(|line| line == "已连接，正在播放"))
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err("LCD handshake or first frame failed".into())
+}
+// Called under update.lock. Keep the existing clip, locale and start mode.
+fn upgrade(s: &Sc, dir: &Path) -> Res<()> {
+    if s.version()?.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+        return Ok(());
+    }
+    let running = match s.info()?.dwCurrentState {
+        SERVICE_RUNNING => true,
+        SERVICE_STOPPED => false,
+        _ => return Err("Service transition pending".into()),
+    };
+    let next = dir.join("next.exe");
+    discard(&next)?;
+    copy_local(
+        &std::env::current_exe().map_err(err)?,
+        &next,
+        128 * 1024 * 1024,
+    )?;
+    if running {
+        s.stop()?
+    }
+    let result = replace_files(dir, true, || {
+        migrate_levels(&dir.join(LIGHT_FILE))?;
+        if running {
+            if let Err(e) = s.start().and_then(|_| await_playback(s)) {
+                s.stop()?;
+                return Err(e);
+            }
+        }
+        if let Err(e) = s.stamp() {
+            if running {
+                s.stop()?
+            }
+            return Err(e);
+        }
+        Ok(())
+    });
+    if result.is_err() && running {
+        s.start()?
+    }
+    discard(&next)?;
+    result
+}
 fn manage(action: Action) -> Res<()> {
     if unsafe { IsUserAnAdmin() } == 0 {
         return Err(tr(
@@ -834,7 +986,9 @@ fn manage(action: Action) -> Res<()> {
     }
     let dir = root()?;
     let scm = Sc::manager(matches!(action, Action::Install(_)))?;
-    let s = scm.find(SERVICE_START | SERVICE_STOP | SERVICE_QUERY_CONFIG | DELETE)?;
+    let s = scm.find(
+        SERVICE_START | SERVICE_STOP | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | DELETE,
+    )?;
     if let Some(s) = s.as_ref() {
         s.check_owner(&dir)?;
         local(&dir)?;
@@ -857,6 +1011,7 @@ fn manage(action: Action) -> Res<()> {
         .open(dir.join("update.lock"))
         .map_err(err)?;
     match action {
+        Action::Upgrade => upgrade(&s, &dir),
         Action::Offline(opt, src) => {
             use std::os::windows::fs::FileExt;
             let data = src
@@ -920,6 +1075,7 @@ pub fn elevate(action: Action) -> Res<()> {
     let exe = std::env::current_exe().map_err(err)?;
     local(&exe)?;
     let cmd = match action {
+        Action::Upgrade => "--service-upgrade".into(),
         Action::Install(None) => "--service-install".into(),
         Action::Install(Some(src)) => {
             valid_lxv(&src)?;
@@ -1140,6 +1296,8 @@ pub fn dispatch(args: &[OsString], play: Play) -> Option<Res<()>> {
             .map_err(err)
             .and_then(crate::offline::Options::parse)
             .and_then(|opt| manage(Action::Offline(opt, args.get(2).map(PathBuf::from)))),
+        ("--service-sync", 1) => sync_service(),
+        ("--service-upgrade", 1) => manage(Action::Upgrade),
         ("--service-run", 1) => run(play),
         ("--service-install", 1) => manage(Action::Install(None)),
         ("--service-install", 2) => manage(Action::Install(Some(PathBuf::from(&args[1])))),
@@ -1154,6 +1312,33 @@ pub fn dispatch(args: &[OsString], play: Play) -> Option<Res<()>> {
 mod tests {
     use super::*;
     #[test]
+    fn service_upgrade_preserves_assets_and_rolls_back() {
+        let dir = std::env::temp_dir().join(format!("LumaArc-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for n in [EXE, MEDIA, LOCALE] {
+            fs::write(dir.join(n), n).unwrap()
+        }
+        fs::write(dir.join(LIGHT_FILE), [0, 1, 1, 1, 0, 0, 15, 1, 2]).unwrap();
+        migrate_levels(&dir.join(LIGHT_FILE)).unwrap();
+        assert_eq!(
+            fs::read(dir.join(LIGHT_FILE)).unwrap(),
+            [25, 1, 1, 1, 0, 0, 25, 1, 2]
+        );
+        fs::write(dir.join("next.exe"), "new").unwrap();
+        assert!(replace_files(&dir, true, || Err("no handshake".into())).is_err());
+        assert_eq!(fs::read_to_string(dir.join(EXE)).unwrap(), EXE);
+        fs::write(dir.join("next.exe"), "new").unwrap();
+        replace_files(&dir, true, || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(EXE)).unwrap(), "new");
+        for n in [MEDIA, LOCALE] {
+            assert_eq!(fs::read_to_string(dir.join(n)).unwrap(), n)
+        }
+        for n in [EXE, MEDIA, LOCALE, LIGHT_FILE] {
+            discard(&dir.join(n)).unwrap()
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn light_modes() {
         for off in [false, true] {
             for shutdown in [false, true] {
@@ -1163,8 +1348,11 @@ mod tests {
                     shutdown,
                 };
                 assert_eq!(Light::decode(v.bytes()), Some(v));
-                assert_eq!(v.effective(true, false), if off { 0 } else { 75 });
-                assert_eq!(v.effective(false, true), if shutdown { 0 } else { 75 });
+                assert_eq!(v.effective(true, false), if off { MIN_LIGHT } else { 75 });
+                assert_eq!(
+                    v.effective(false, true),
+                    if shutdown { MIN_LIGHT } else { 75 }
+                );
                 assert_eq!(v.effective(false, false), 75);
             }
         }

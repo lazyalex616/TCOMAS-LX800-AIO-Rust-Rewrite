@@ -73,7 +73,7 @@ type Phase =
   | "restart"
   | "error";
 function useUpdates(enabled: boolean) {
-  const [version, setVersion] = useState("1.3.0");
+  const [version, setVersion] = useState("1.3.1");
   const [phase, setPhase] = useState<Phase>("idle");
   const [release, setRelease] = useState<Update | null>(null);
   const [progress, setProgress] = useState({ loaded: 0, total: 0 });

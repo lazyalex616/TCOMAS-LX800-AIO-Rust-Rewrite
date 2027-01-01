@@ -65,6 +65,7 @@ function Toggle({
     </Field>
   );
 }
+const minLight = 25;
 function Range({
   label,
   value,
@@ -75,6 +76,7 @@ function Range({
   onChange: (n: number) => void;
 }) {
   const [v, set] = useState(value);
+  const fill = ((v - minLight) * 100) / (100 - minLight);
   useEffect(() => set(value), [value]);
   return (
     <div className="range">
@@ -84,9 +86,9 @@ function Range({
       <input
         type="range"
         style={{
-          background: `linear-gradient(to right,var(--accent) ${v}%,var(--track) ${v}%)`,
+          background: `linear-gradient(to right,var(--accent) ${fill}%,var(--track) ${fill}%)`,
         }}
-        min={0}
+        min={minLight}
         max={100}
         aria-label={label}
         value={v}
@@ -333,6 +335,10 @@ export default function App() {
       name(a).toLowerCase().includes(filter.trim().toLowerCase()),
   );
   const reduceMotion = useReducedMotion();
+  const needsSync =
+    installed &&
+    !!state.engineVersion &&
+    state.engineVersion !== state.serviceVersion;
   const running = active || state.background;
   const [grid, showGrid] = useState(false);
   const rail = useRef<HTMLDivElement>(null);
@@ -470,16 +476,22 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <div className="status" role="status">
-          <i className={running ? "green" : ""} />
-          {busy
-            ? t("处理中", "Working")
-            : active
-              ? t("服务运行中", "Service active")
-              : state.background
-                ? t("后台播放中", "Playing")
-                : t("本地预览", "Preview")}
-        </div>
+        {needsSync && !busy ? (
+          <button className="status" onClick={() => setTab("service")}>
+            {t("服务待更新", "Update service")}
+          </button>
+        ) : (
+          <div className="status" role="status">
+            <i className={running ? "green" : ""} />
+            {busy
+              ? t("处理中", "Working")
+              : active
+                ? t("服务运行中", "Service active")
+                : state.background
+                  ? t("后台播放中", "Playing")
+                  : t("本地预览", "Preview")}
+          </div>
+        )}
       </header>
       {tab === "prefs" ? (
         <main className="settings">
@@ -647,12 +659,12 @@ export default function App() {
                     onChange={(level) => light({ level })}
                   />
                   <Toggle
-                    label={t("显示器息屏时调暗", "Dim on screen off")}
+                    label={t("息屏时调至 25%", "Screen off · 25%")}
                     value={state.light.off}
                     change={(off) => light({ off })}
                   />
                   <Toggle
-                    label={t("关机时熄灭", "Dark on shutdown")}
+                    label={t("关机时调至 25%", "Shutdown · 25%")}
                     value={state.light.shutdown}
                     change={(shutdown) => light({ shutdown })}
                   />
@@ -693,6 +705,18 @@ export default function App() {
                   <Power />
                   {t("系统服务", "System service")}
                 </h2>
+                {installed && state.engineVersion && (
+                  <p>
+                    {t("播放引擎", "Engine")} {state.engineVersion} ·{" "}
+                    {t("服务", "Service")}{" "}
+                    {state.serviceVersion || t("旧版", "Legacy")}
+                  </p>
+                )}
+                {needsSync && (
+                  <Button disabled={!hw} onClick={() => act("syncService")}>
+                    {t("同步服务版本", "Sync service version")}
+                  </Button>
+                )}
                 <p>
                   {t(
                     "关闭窗口后，Windows 服务会继续播放。",

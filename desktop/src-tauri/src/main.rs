@@ -25,6 +25,7 @@ const ACTIONS: &[&str] = &[
     "background",
     "stop",
     "install",
+    "syncService",
     "serviceStart",
     "serviceStop",
     "uninstall",

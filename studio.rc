@@ -2,8 +2,8 @@
 2 ICON "Design2.ico"
 3 ICON "Design3.ico"
 1 VERSIONINFO
-FILEVERSION 1,3,0,0
-PRODUCTVERSION 1,3,0,0
+FILEVERSION 1,3,1,0
+PRODUCTVERSION 1,3,1,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,9 +12,9 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "LumaArc for TCOMAS LX800"
-   VALUE "FileVersion", "1.3.0"
+   VALUE "FileVersion", "1.3.1"
    VALUE "ProductName", "LumaArc"
-   VALUE "ProductVersion", "1.3.0"
+   VALUE "ProductVersion", "1.3.1"
    VALUE "OriginalFilename", "LumaArc.exe"
   END
  END

@@ -20,13 +20,18 @@ impl Default for Options {
         Self {
             mode: 0,
             temp: false,
-            level: 15,
+            level: service::MIN_LIGHT,
         }
     }
 }
 impl Options {
     pub fn pack(self) -> u32 {
-        u32::from_le_bytes([self.mode, self.temp as u8, self.level, 1])
+        u32::from_le_bytes([
+            self.mode,
+            self.temp as u8,
+            self.level.max(service::MIN_LIGHT),
+            1,
+        ])
     }
     pub fn parse(word: u32) -> Res<Self> {
         let [mode, temp, level, version] = word.to_le_bytes();
@@ -36,7 +41,7 @@ impl Options {
         Ok(Self {
             mode,
             temp: temp == 1,
-            level,
+            level: level.max(service::MIN_LIGHT),
         })
     }
 }
@@ -275,7 +280,11 @@ pub fn program(opt: Options, data: Option<&[u8]>) -> Res<()> {
     std::thread::sleep(Duration::from_millis(50));
     d.control_write(&cmd(0x1e, opt.mode.into()))?;
     std::thread::sleep(Duration::from_millis(50));
-    d.brightness(if opt.mode == 2 { 0 } else { opt.level })?;
+    d.brightness(if opt.mode == 2 {
+        0
+    } else {
+        opt.level.max(service::MIN_LIGHT)
+    })?;
     std::thread::sleep(Duration::from_millis(650));
     Ok(())
 }

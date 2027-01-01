@@ -18,6 +18,8 @@ export type Status = Config & {
   light: Light;
   offline: Offline;
   service: string;
+  engineVersion?: string;
+  serviceVersion?: string | null;
   background: boolean;
   diagnostics: string[];
 };
@@ -27,7 +29,7 @@ export const initial: Status = {
   rotation: 90,
   overlay: 0,
   light: { level: 100, off: false, shutdown: false },
-  offline: { level: 15, mode: 0, temp: false },
+  offline: { level: 25, mode: 0, temp: false },
   rate: 30,
   service: "unknown",
   background: false,
